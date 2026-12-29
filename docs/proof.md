@@ -1,11 +1,11 @@
 # M3 throwaway-image proof harness
 
 `scripts/proof.py` is the acceptance oracle for the v0.1 data-extent accounting
-(`lastref-core` issue #14). It creates a disposable Btrfs image for **every**
-selection case, builds a deterministic Snapper-style fixture, runs
-`lastref scan`, then independently deletes exactly the selected snapshots and
-compares the index's predicted freed data bytes with the actual filesystem
-Data-used delta.
+(`lastref-core` issue #14) and Timeshift discovery (`lastref-core` issue #30).
+It creates a disposable Btrfs image for **every** selection case, builds a
+deterministic Snapper-style or Timeshift-style fixture, runs `lastref scan`,
+then independently deletes exactly the selected snapshot roots and compares the
+index's predicted freed data bytes with the actual filesystem Data-used delta.
 
 `scripts/proof-vm.sh` is the host-side orchestrator used by `mise run proof`.
 By default it builds a static x86_64-musl `lastref`, uploads it plus the guest
@@ -73,11 +73,11 @@ example to test the harness plumbing with a throwaway mock placed only under
 `/tmp`. **A mock/plumbing run is not a proof of the scanner.** Do not commit a
 mock into this repository.
 
-## What the fixture contains
+## Snapper fixture
 
-Each case starts from a fresh 1 GiB sparse image (`mkfs.btrfs`, loop-mounted at a
-unique temp mountpoint with `compress=zstd:3,noatime`). A temporary Snapper
-config directory contains:
+Each Snapper case starts from a fresh 1 GiB sparse image (`mkfs.btrfs`,
+loop-mounted at a unique temp mountpoint with `compress=zstd:3,noatime`). A
+temporary Snapper config directory contains:
 
 ```text
 snapper-configs/root:
@@ -111,36 +111,135 @@ This produces groups freed by single snapshots, a pair, and all snapshots,
 plus live-owned shared groups that must never be freed, plus compressed,
 reflinked, partially referenced, preallocated, sparse/hole, and inline content.
 
+The Snapper scan invokes the CLI without `--timeshift-config`, so the missing
+default `/etc/timeshift/timeshift.json` is silently skipped; the index must
+contain Snapper snapshots only and exactly the Snapper live root and snapshot
+root ids (no cross-manager discovery).
+
+## Timeshift fixture layout
+
+Each Timeshift case also starts from a fresh 1 GiB sparse Btrfs image, mounted
+realistically as three mounts of the same filesystem:
+
+```text
+<work>/top     <- loop device, -o compress=zstd:3,noatime,subvolid=5  (top-level root id 5)
+<work>/rootfs  <- loop device, -o compress=zstd:3,noatime,subvol=/@
+<work>/homefs  <- loop device, -o compress=zstd:3,noatime,subvol=/@home
+```
+
+This makes `/proc/self/mountinfo` show Btrfs mounts whose subvolume roots are
+`/` (top-level), `/@`, and `/@home`, matching real Timeshift layouts. The
+top-level mount contains:
+
+```text
+<top>/@                    live source subvolume (root id 256)
+<top>/@home                live home source subvolume (root id 257)
+<top>/@/nested             nested out-of-scope subvolume with 32 KiB data
+<top>/timeshift-btrfs/snapshots/<YYYY-MM-DD_HH-MM-SS>/
+  info.json                real Timeshift metadata shape
+  @                        writable snapshot of live @ (no `-r`)
+  @home                    writable snapshot of live @home (no `-r`)
+```
+
+The temporary Timeshift config directory contains `timeshift.json` with the
+real string-valued config shape: `"btrfs_mode": "true"`,
+`"include_btrfs_home": "true"`, `"backup_device_uuid"` set to the image fsid,
+schedule/count fields, and `"exclude": ["/timeshift-btrfs/*"]`. The Snapper
+config directory passed via `--snapper-config-dir` is an existing empty
+directory, so Snapper discovery must return nothing and must not leak into the
+Timeshift index.
+
+Three Timeshift snapshots are created, each capturing both `@` and `@home`
+(six physical snapshot roots grouped into three logical snapshots). Directory
+names deliberately use local-ish wall-clock strings different from the UTC
+`created` epoch seconds:
+
+| Snapshot | Directory name | `info.json` `created` (UTC epoch) | Expected RFC 3339 UTC timestamp |
+| --- | --- | ---: | --- |
+| 1 | `2026-12-29_18-30-00` | `1798545600` | `2026-12-29T12:00:00Z` |
+| 2 | `2026-12-29_19-45-00` | `1798549200` | `2026-12-29T13:00:00Z` |
+| 3 | `2026-12-29_21-15-00` | `1798552800` | `2026-12-29T14:00:00Z` |
+
+`info.json` also contains `type: "btrfs"`, `sys-uuid`, `comments`, `tags`,
+`live: "false"`, and a `subvolumes` map listing both `@` and `@home`. Snapshot
+roots are created with `btrfs subvolume snapshot` **without** `-r` because real
+Timeshift snapshots are writable.
+
+The Timeshift content timeline mirrors the Snapper coverage while adding
+cross-root reflinks to force `(manager, config, display_name)` multi-root
+grouping:
+
+| Stage | Operations |
+| --- | --- |
+| Before snapshot 1 | In `@`: `plain.bin` 64 KiB + reflinks `shared.bin`, `dup.bin`; `comp.bin` 512 KiB zeros; `unique1.txt`; `prealloc1.bin`; partial/reflinked `partial1*`; sparse `hole1.bin`; `tiny1.txt`; `shared12.bin`; `shared123.bin`; `mutate.bin`; cross-root reflinks `cross1.bin`, `cross12.bin`, `cross123.bin` mirrored into `@home`; nested `nested/nested.bin`. In `@home`: `home_shared_all.bin`, `home_reflink_plain.bin` (reflink of `@`'s `plain.bin`), `home_unique1.bin`, `home_shared12.bin`, `home_shared123.bin`, `home_mutate.bin`, plus the home side of the cross-root reflinks |
+| Between 1 and 2 | Delete snapshot-1-only files including `cross1.bin`/`home_cross1.bin`; create `s2only.bin` and `home_s2only.bin`; reflink `comp.bin` → `comp_mut.bin` + partial overwrite; overwrite `plain.bin` fully; partial overwrite `mutate.bin` and `home_mutate.bin` |
+| Between 2 and 3 | Delete `shared12.bin`, `s2only.bin`, `cross12.bin` and home counterparts; create `s3only.bin`/`home_s3only.bin`; partial overwrite `mutate.bin` and `home_mutate.bin` |
+| After snapshot 3 | Delete `shared123.bin`, `s3only.bin`, `comp_mut.bin`, `mutate.bin`, `cross123.bin` and home counterparts so live `@`/`@home` diverge from all snapshots |
+
+The cross-root files have extents owned by both `@` and `@home` snapshot roots
+for the selected snapshot subset; freeing them is only predicted correctly when
+all roots in the Timeshift snapshot directory are selected together. The
+nested subvolume inside `@` is out of Timeshift scope, so its 32 KiB remains in
+`unexplained_data_bytes`.
+
 ## Selection cases
 
 Every case rebuilds the fixture on a **fresh image** so actual deletion deltas
 are independent and there is no accumulation between cases:
 
-| Case | Selected snapshots |
-| --- | --- |
-| `single-1` | `{1}` |
-| `single-2` | `{2}` |
-| `single-3` | `{3}` |
-| `pair-1-2` | `{1, 2}` |
-| `all` | `{1, 2, 3}` |
+| Case | Manager | Selected snapshots |
+| --- | --- | --- |
+| `snapper-single-1` | Snapper | `{1}` |
+| `snapper-single-2` | Snapper | `{2}` |
+| `snapper-single-3` | Snapper | `{3}` |
+| `snapper-pair-1-2` | Snapper | `{1, 2}` |
+| `snapper-all` | Snapper | `{1, 2, 3}` |
+| `timeshift-single-1` | Timeshift | snapshot dir 1 (`@` + `@home` roots) |
+| `timeshift-single-2` | Timeshift | snapshot dir 2 (`@` + `@home` roots) |
+| `timeshift-pair-1-2` | Timeshift | snapshot dirs 1 + 2 (all four roots) |
+| `timeshift-all` | Timeshift | snapshot dirs 1 + 2 + 3 (all six roots) |
+
+For Timeshift selection, all index snapshot entries sharing a snapshot
+directory are grouped by `(manager, config, display_name, timestamp)` as the
+Timeshift module docs require; selecting a snapshot means selecting every root
+id in that group.
 
 For each case the harness:
 
 1. Measures a stabilized baseline with `btrfs filesystem usage -b` (Data,
    Metadata, System) after `sync` / `btrfs filesystem sync`, and records the
    on-disk superblock generation.
-2. Runs `lastref scan --mountpoint <mnt> --snapper-config-dir <configs>
-   --output <index.jsonl>`.
-3. Re-measures usage/generation and fails if the scanner changed the
+2. For Timeshift cases, first probes a scan without `--timeshift-config` (when
+   the host has no default `/etc/timeshift/timeshift.json` or
+   `/etc/timeshift.json`) and with the empty Snapper config dir: the default
+   missing Timeshift config must be silently skipped, producing no snapshots,
+   no live roots, no stale flag, and no Timeshift warning. The probe scan must
+   also leave usage/generation unchanged.
+3. Runs `lastref scan --mountpoint <top> --snapper-config-dir <configs>
+   --timeshift-config <config-dir-or-file> --output <index.jsonl>` (the
+   `--timeshift-config` argument alternates between the config directory and
+   the `timeshift.json` file across cases to cover both accepted forms).
+4. Re-measures usage/generation and fails if the scanner changed the
    filesystem in any way (read-only verification).
-4. Parses and strictly validates the JSONL v1 index (schema/fields, owner
-   consistency, group ordering/dedup, totals arithmetic, `stale=false`).
-5. Verifies the scanner's root ids match `btrfs inspect-internal rootid` for
-   live root and snapshots 1/2/3, and that only those four roots are owners
-   (nested `.snapshots` and `nested` roots are not owners). It also checks the
-   header `uuid` against the on-disk fsid and `totals.{data,metadata,system}`
-   against the measured baseline usage.
-6. Computes predicted freed bytes from the index groups:
+5. Parses and strictly validates the JSONL v1 index (schema/fields, owner
+   consistency, group ordering/dedup, totals arithmetic, `stale=false`, no
+   unexpected scanner warnings).
+6. Verifies root ids and metadata:
+   - Snapper: `btrfs inspect-internal rootid` for the live root and snapshots
+     1/2/3; only those four roots are owners; `.snapshots` and `nested` roots
+     are not owners; only Snapper manager entries exist.
+   - Timeshift: live root ids for `@` and `@home`; six snapshot root ids for
+     the three directories; snapshot ids are
+     `timeshift:timeshift:<dir>:<subvol>`; `config` is `timeshift`;
+     timestamps are RFC 3339 UTC from `info.json` `created` (not directory
+     names); descriptions come from `comments`; each directory forms one
+     `(manager, config, display_name, timestamp)` group with both `@` and
+     `@home` roots; `source_root_id` maps to the matching live root; only
+     Timeshift manager entries exist. It also checks the header `uuid` against
+     the on-disk fsid and `totals.{data,metadata,system}` against the measured
+     baseline usage, and that `unexplained_data_bytes` equals the 32 KiB
+     out-of-scope nested-subvolume data.
+7. Computes predicted freed bytes from the index groups:
 
    ```text
    freed_bytes(S) = sum(group.bytes for group in groups
@@ -150,17 +249,19 @@ For each case the harness:
 
    Live roots are never selectable, so any group containing a live root is
    never predicted as freed.
-7. Deletes exactly the selected snapshot subvolumes with
-   `btrfs subvolume delete --commit-after`, waits for async cleaner completion
+8. Deletes exactly the selected snapshot subvolumes with
+   `btrfs subvolume delete --commit-after` (Timeshift: both `@` and `@home`
+   under each selected snapshot directory), waits for async cleaner completion
    and stable usage/generation, and measures usage again.
-8. Compares predicted freed bytes with the independent actual
+9. Compares predicted freed bytes with the independent actual
    `Data used before - Data used after`. Metadata and System deltas are
    reported separately and are not part of the prediction (`unexplained` in
    the table is the index header's `unexplained_data_bytes`, here the 32 KiB
    nested-subvolume data).
 
-It also verifies the live source root still exists and is still the same root id
-after deletion; the harness never deletes the live source root.
+It also verifies the live source root(s) still exist and keep the same root id
+after deletion, and that unselected snapshot roots remain intact. The harness
+never deletes live source roots.
 
 ## Measurement, async deletion, and tolerance
 
@@ -184,25 +285,24 @@ after deletion; the harness never deletes the live source root.
 ## Expected output
 
 Progress lines stream per case (`fixture ready`, `baseline`, `index ok`,
-`deletion stabilized`, `result`), followed by a table:
+`deletion stabilized`, `result`), followed by a table with Snapper and
+Timeshift case names:
 
 ```text
-Proof report (data delta = Data used before - after; positive means freed bytes)
-Case        Selection      Predicted       Actual       Diff    MetaDelta   SysDelta  Unexplained Result
---------------------------------------------------------------------------------------------------------------------
-single-1    {1}              147,456      147,456          0       16,384          0       32,768 PASS
+Proof report (Snapper + Timeshift; data delta = Data used before - after; positive means freed bytes)
+Case                Selection      Predicted       Actual       Diff    MetaDelta   SysDelta  Unexplained Result
+----------------------------------------------------------------------------------------------------------------------------
+snapper-single-1    {1}              147,456      147,456          0       16,384          0       32,768 PASS
 ...
---------------------------------------------------------------------------------------------------------------------
-RESULT: PASS (5/5 cases exact 0-byte match)
+timeshift-all       {1,2,3}          413,696      413,696          0       98,304          0       32,768 PASS
+----------------------------------------------------------------------------------------------------------------------------
+RESULT: PASS (9/9 cases exact 0-byte match)
 ```
 
 The exact byte values depend on Btrfs compression allocation but the
 predicted and actual columns must agree. Exit code is 0 only when all cases pass
 (exact or explicitly tolerated under-promise); any mismatch/failure returns
-non-zero. With the fixture mechanics plumbing run (temporary M0 probe as a
-mock, not a scanner proof), all five cases were exact zero-difference on the
-VM with `single-1=147,456`, `single-2=16,384`, `single-3=20,480`,
-`pair-1-2=180,224`, `all=258,048` freed Data bytes and `unexplained=32,768`.
+non-zero.
 
 ## VM details
 
@@ -239,35 +339,56 @@ VM with `single-1=147,456`, `single-2=16,384`, `single-3=20,480`,
 - `info.xml` `<date>` is UTC without a timezone suffix (e.g.
   `2026-12-29 08:00:00`); the fixture uses fixed UTC dates and the scanner
   should normalize them explicitly.
+- Multiple mounts of the same loop device (top-level `subvolid=5`, `@`,
+  `@home`) work cleanly, and `btrfs subvolume delete --commit-after` can delete
+  snapshot root subvolumes through the top-level mount for Timeshift roots.
 
 ## Cleanup and failure handling
 
 The fixture registers every image, temp mountpoint, loop device, and config
 directory. Cleanup runs on normal completion, on any exception, and on
-`SIGINT`/`SIGTERM`/`SIGHUP` (unmount, loop detach, remove temp directories and
-images). If an unmount or loop detach somehow fails, the temp directory is
+`SIGINT`/`SIGTERM`/`SIGHUP`. Mounts are unmounted in reverse mount order so
+Timeshift's `@`/`@home` child subvolume mounts are detached before the
+top-level mount, then the loop device is detached and temp directories/images
+are removed. If an unmount or loop detach somehow fails, the temp directory is
 preserved rather than recursively deleting a mounted filesystem, and a warning
 is printed. The host orchestrator also removes the remote upload directory in
 its `EXIT` trap.
 
-## Recorded M3 run (2026-12-29)
+## Recorded v0.3 Timeshift proof run (2026-12-29)
 
 `mise run proof` passed on VM `lastref-proof` (Ubuntu 24.04.5, kernel
-6.8.0-155, btrfs-progs 6.6.3) with 5/5 cases matching exactly (0-byte data
-difference):
+6.8.0-155, btrfs-progs 6.6.3) with **9/9 cases matching exactly (0-byte data
+difference)**: 5 Snapper cases plus 4 Timeshift cases.
 
 | Case | Selection | Predicted | Actual data delta | Diff | Metadata delta |
 | --- | --- | ---: | ---: | ---: | ---: |
-| single-1 | {1} | 147,456 | 147,456 | 0 | 16,384 |
-| single-2 | {2} | 16,384 | 16,384 | 0 | 16,384 |
-| single-3 | {3} | 20,480 | 20,480 | 0 | 16,384 |
-| pair-1-2 | {1,2} | 180,224 | 180,224 | 0 | 32,768 |
-| all | {1,2,3} | 258,048 | 258,048 | 0 | 49,152 |
+| snapper-single-1 | {1} | 147,456 | 147,456 | 0 | 16,384 |
+| snapper-single-2 | {2} | 16,384 | 16,384 | 0 | 16,384 |
+| snapper-single-3 | {3} | 20,480 | 20,480 | 0 | 16,384 |
+| snapper-pair-1-2 | {1,2} | 180,224 | 180,224 | 0 | 32,768 |
+| snapper-all | {1,2,3} | 258,048 | 258,048 | 0 | 49,152 |
+| timeshift-single-1 | dir 1 (`@`+`@home`) | 180,224 | 180,224 | 0 | 32,768 |
+| timeshift-single-2 | dir 2 (`@`+`@home`) | 32,768 | 32,768 | 0 | 32,768 |
+| timeshift-pair-1-2 | dirs 1+2 (4 roots) | 262,144 | 262,144 | 0 | 65,536 |
+| timeshift-all | dirs 1+2+3 (6 roots) | 413,696 | 413,696 | 0 | 98,304 |
 
 All cases reported `unexplained_data_bytes = 32,768` (the out-of-scope nested
-subvolume) and passed the scanner read-only check (usage and generation
-unchanged). Re-run after the v0.2.0 hardening changes (bounded stale retries +
-compact grouped scanner): still 5/5 exact 0-byte match. If any future case
-fails, inspect the index groups and the real versus predicted bytes before
-accepting; do not widen the tolerance silently. The 4 KiB ceiling is the
-tentative hard cap, with exact 0-byte matches expected on this crafted fixture.
+subvolume), `system_delta = 0`, and passed the scanner read-only check (usage
+and generation unchanged). Timeshift cases each also passed the default-missing
+Timeshift config probe (silently skipped, no roots discovered, no warnings),
+discovered exactly live roots `@=256` and `@home=257` plus the six snapshot
+roots grouped into three directories, and accepted both config-directory and
+config-file forms of `--timeshift-config`. Snapper cases discovered only their
+Snapper roots and ignored the absent Timeshift config.
+
+Cleanup was additionally validated on the VM: after the full run, after an
+injected scanner failure, and after `SIGTERM` mid-case both during a Snapper
+fixture and after Timeshift's top-level, `@`, and `@home` mounts were all
+active. In every case no leftover `lastref-proof-*` mounts, loop devices, or
+temp directories remained.
+
+If any future case fails, inspect the index groups and the real versus
+predicted bytes before accepting; do not widen the tolerance silently. The
+4 KiB ceiling is the tentative hard cap, with exact 0-byte matches expected on
+these crafted fixtures.
