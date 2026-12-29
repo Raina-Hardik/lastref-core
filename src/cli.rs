@@ -15,6 +15,10 @@ use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::index::{self, IndexError};
+use crate::model::Index;
+use crate::scan::scan_mountpoint;
+
 /// Default Btrfs mountpoint to scan.
 pub const DEFAULT_MOUNTPOINT: &str = "/";
 
@@ -143,6 +147,25 @@ pub trait IndexDocument {
 
     /// Render compact JSONL.
     fn write_compact(&self, out: &mut dyn Write) -> io::Result<()>;
+
+    /// Access the concrete index for atomic file writing when available.
+    fn as_index(&self) -> Option<&Index> {
+        None
+    }
+}
+
+impl IndexDocument for Index {
+    fn write_pretty(&self, out: &mut dyn Write) -> io::Result<()> {
+        index::write_index_pretty(self, out).map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    fn write_compact(&self, out: &mut dyn Write) -> io::Result<()> {
+        index::write_index_compact(self, out).map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    fn as_index(&self) -> Option<&Index> {
+        Some(self)
+    }
 }
 
 /// Produces an index for a scan request.
@@ -167,10 +190,6 @@ pub enum CliError {
     InvalidMountpoint { path: PathBuf, reason: String },
     /// The mountpoint exists but is not on a Btrfs filesystem.
     NotBtrfs { path: PathBuf },
-    /// Placeholder scanner; the real scanner arrives in M2.
-    ScanNotImplemented,
-    /// Placeholder file writer; the atomic writer lives with the index module.
-    FileOutputNotImplemented,
     /// The backend scan failed.
     ScanFailed { message: String },
     /// Writing output failed.
@@ -195,10 +214,6 @@ impl fmt::Display for CliError {
                     "mountpoint '{}' is not a Btrfs filesystem",
                     path.display()
                 )
-            }
-            Self::ScanNotImplemented => write!(f, "scan is not implemented yet"),
-            Self::FileOutputNotImplemented => {
-                write!(f, "atomic index file output is not implemented yet")
             }
             Self::ScanFailed { message } => write!(f, "scan failed: {message}"),
             Self::WriteOutput {
@@ -286,7 +301,7 @@ fn filesystem_magic(path: &Path) -> io::Result<i64> {
         .map_err(|_| io::Error::other("filesystem magic does not fit in i64"))
 }
 
-/// Placeholder scanner used by the binary until the M2 scanner lands.
+/// Real scanner used by the binary.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemScanner;
 
@@ -294,18 +309,45 @@ impl Scanner for SystemScanner {
     fn scan(&self, request: &ScanRequest) -> Result<Box<dyn IndexDocument>, CliError> {
         check_root(current_euid())?;
         validate_mountpoint(&request.mountpoint)?;
-        Err(CliError::ScanNotImplemented)
+        let result =
+            scan_mountpoint(&request.mountpoint, &request.snapper_config_dir).map_err(|error| {
+                CliError::ScanFailed {
+                    message: error.to_string(),
+                }
+            })?;
+        for warning in &result.warnings {
+            eprintln!("warning: {warning}");
+        }
+        Ok(Box::new(result.index))
     }
 }
 
-/// Placeholder file writer. The index slice provides atomic compact writing;
-/// this CLI wires that implementation behind [`IndexFileWriter`].
+/// Writes compact JSONL indexes atomically via the index module.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemFileWriter;
 
 impl IndexFileWriter for SystemFileWriter {
-    fn write_atomic(&self, _path: &Path, _index: &dyn IndexDocument) -> Result<(), CliError> {
-        Err(CliError::FileOutputNotImplemented)
+    fn write_atomic(&self, path: &Path, index: &dyn IndexDocument) -> Result<(), CliError> {
+        let destination = path.display().to_string();
+        let Some(concrete) = index.as_index() else {
+            return Err(CliError::WriteOutput {
+                destination,
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "index document does not support atomic file output",
+                ),
+            });
+        };
+        index::write_index_file_atomic(path, concrete).map_err(|error| match error {
+            IndexError::Io(source) => CliError::WriteOutput {
+                destination,
+                source,
+            },
+            other => CliError::WriteOutput {
+                destination,
+                source: io::Error::other(other.to_string()),
+            },
+        })
     }
 }
 
@@ -740,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn system_scanner_enforces_root_before_stub_error() {
+    fn system_scanner_enforces_root_before_scanning() {
         let request = ScanRequest {
             mountpoint: PathBuf::from("/"),
             snapper_config_dir: PathBuf::from(DEFAULT_SNAPPER_CONFIG_DIR),
@@ -748,8 +790,7 @@ mod tests {
         let result = SystemScanner.scan(&request);
         match current_euid() {
             0 => match result {
-                Err(CliError::NotBtrfs { .. }) | Err(CliError::ScanNotImplemented) => {}
-                Ok(_) => panic!("root scan unexpectedly succeeded"),
+                Err(CliError::NotBtrfs { .. }) | Err(CliError::ScanFailed { .. }) | Ok(_) => {}
                 Err(other) => panic!("unexpected root scan error: {other:?}"),
             },
             euid => match result {
@@ -761,11 +802,11 @@ mod tests {
     }
 
     #[test]
-    fn system_file_writer_is_explicit_placeholder() {
+    fn system_file_writer_requires_concrete_index() {
         let error = SystemFileWriter
             .write_atomic(Path::new("/tmp/out"), &FakeIndex)
-            .expect_err("placeholder writer must fail clearly");
-        assert!(matches!(error, CliError::FileOutputNotImplemented));
+            .expect_err("generic document cannot be written atomically");
+        assert!(matches!(error, CliError::WriteOutput { .. }));
     }
 
     fn unique_temp_path(label: &str) -> PathBuf {
