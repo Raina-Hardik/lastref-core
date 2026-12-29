@@ -4,6 +4,7 @@
 //! versioned JSONL index format (`index`). Scanner and CLI layers build on
 //! these APIs.
 
+pub mod btrfs;
 pub mod cli;
 pub mod index;
 pub mod model;
