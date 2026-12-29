@@ -250,16 +250,23 @@ preserved rather than recursively deleting a mounted filesystem, and a warning
 is printed. The host orchestrator also removes the remote upload directory in
 its `EXIT` trap.
 
-## Current status / remaining work
+## Recorded M3 run (2026-12-29)
 
-The M2 real `lastref scan` implementation (read-only Btrfs tree/extent scan +
-Snapper discovery) is being implemented in parallel. Once it lands, run:
+`mise run proof` passed on VM `lastref-proof` (Ubuntu 24.04.5, kernel
+6.8.0-155, btrfs-progs 6.6.3) with 5/5 cases matching exactly (0-byte data
+difference):
 
-```bash
-mise run proof
-```
+| Case | Selection | Predicted | Actual data delta | Diff | Metadata delta |
+| --- | --- | ---: | ---: | ---: | ---: |
+| single-1 | {1} | 147,456 | 147,456 | 0 | 16,384 |
+| single-2 | {2} | 16,384 | 16,384 | 0 | 16,384 |
+| single-3 | {3} | 20,480 | 20,480 | 0 | 16,384 |
+| pair-1-2 | {1,2} | 180,224 | 180,224 | 0 | 32,768 |
+| all | {1,2,3} | 258,048 | 258,048 | 0 | 49,152 |
 
-and treat the proof report as the M3 acceptance gate. If any case fails, inspect
-the index groups and the real versus predicted bytes before accepting; do not
-widen the tolerance silently. The 4 KiB ceiling is the tentative hard cap from
-the plan, with exact 0-byte matches expected on this crafted fixture.
+Every case reported `unexplained_data_bytes = 32,768` (the out-of-scope nested
+subvolume) and the scanner read-only check passed (usage and generation
+unchanged). If any future case fails, inspect the index groups and the real
+versus predicted bytes before accepting; do not widen the tolerance silently.
+The 4 KiB ceiling is the tentative hard cap, with exact 0-byte matches
+expected on this crafted fixture.

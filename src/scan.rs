@@ -160,13 +160,64 @@ pub fn scan_mountpoint(
         .iter()
         .fold(0u64, |total, group| total.saturating_add(group.bytes));
     let stats = &mount_scan.scan.stats;
+    let accounted_exceeds_used = accounted_data_bytes > usage.data_used_bytes;
     let stale = mount_scan.generation_changed()
         || fs_info_end.generation != mount_scan.fs_info_end.generation
         || stats.missing_count > 0
         || stats.non_data_items > 0
         || stats.ref_length_conflicts > 0
         || stats.length_mismatch_count > 0
-        || accounted_data_bytes > usage.data_used_bytes;
+        || accounted_exceeds_used;
+
+    if mount_scan.generation_changed() {
+        warnings.push(format!(
+            "filesystem generation changed during scan ({} -> {})",
+            mount_scan.fs_info_start.generation, mount_scan.fs_info_end.generation
+        ));
+    }
+    if fs_info_end.generation != mount_scan.fs_info_end.generation {
+        warnings.push(format!(
+            "filesystem generation changed after scan ({} -> {})",
+            mount_scan.fs_info_end.generation, fs_info_end.generation
+        ));
+    }
+    if stats.missing_count > 0 {
+        let sample = stats
+            .missing_bytenrs
+            .iter()
+            .take(8)
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        warnings.push(format!(
+            "{} referenced data extent(s) had no matching extent item (first bytenr(s): {sample}); index marked stale",
+            stats.missing_count
+        ));
+    }
+    if stats.non_data_items > 0 {
+        warnings.push(format!(
+            "{} referenced extent(s) lacked the DATA flag; index marked stale",
+            stats.non_data_items
+        ));
+    }
+    if stats.ref_length_conflicts > 0 {
+        warnings.push(format!(
+            "{} extent reference(s) reported conflicting lengths; index marked stale",
+            stats.ref_length_conflicts
+        ));
+    }
+    if stats.length_mismatch_count > 0 {
+        warnings.push(format!(
+            "{} extent(s) had extent-item lengths differing from disk_num_bytes; index marked stale",
+            stats.length_mismatch_count
+        ));
+    }
+    if accounted_exceeds_used {
+        warnings.push(format!(
+            "accounted data bytes ({accounted_data_bytes}) exceed filesystem data used ({}); index marked stale",
+            usage.data_used_bytes
+        ));
+    }
 
     let unexplained_data_bytes = usage.data_used_bytes.saturating_sub(accounted_data_bytes);
     let mountpoint_string = std::fs::canonicalize(mountpoint)

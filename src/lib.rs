@@ -1,8 +1,14 @@
 //! Core scanner and extent-sharing engine for lastref.
 //!
-//! This crate currently provides the pure M1 data model (`model`) and the
-//! versioned JSONL index format (`index`). Scanner and CLI layers build on
-//! these APIs.
+//! The crate provides:
+//!
+//! - [`model`]: owners, groups, and freed-space selection math
+//! - [`index`]: versioned JSONL v1 index read/write and validation
+//! - [`btrfs`]: read-only Btrfs ioctls, tree search, root metadata, extent scan
+//! - [`snapshot`]: layout-independent Snapper config/`info.xml` discovery
+//! - [`scan`]: end-to-end scan orchestration into an [`model::Index`]
+//! - [`cli`]: `lastref` command-line parsing, output policy, and `--dry-run`
+//! - [`xdg`]: XDG Base Directory path resolution helpers
 
 pub mod btrfs;
 pub mod cli;
