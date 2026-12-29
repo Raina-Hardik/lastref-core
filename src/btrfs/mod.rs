@@ -9,6 +9,7 @@
 pub mod decode;
 pub mod detail;
 pub mod ioctl;
+pub mod metadata;
 pub mod roots;
 pub mod scan;
 #[cfg(test)]
@@ -29,6 +30,9 @@ pub use detail::{
 pub use ioctl::{
     BTRFS_FS_INFO_REQUESTED_FLAGS, BtrfsError, FeaturesArgs, FsInfoArgs, GetSubvolInfoArgs,
     InoLookupArgs, SearchArgsV2Hdr, SearchHeader, SearchKey, SpaceInfoEntry,
+};
+pub use metadata::{
+    MetadataScan, MetadataScanStats, scan_metadata_extents, scan_metadata_extents_with_io,
 };
 pub use roots::{
     FIRST_USER_ROOT_ID, Features, FsInfo, LAST_USER_ROOT_ID, MountInfo, RootBackref, RootInfo,
@@ -140,6 +144,18 @@ impl Btrfs {
     /// Scan data extents using the default search configuration.
     pub fn scan_extents_default(&self, root_ids: &[u64]) -> Result<ExtentScan, BtrfsError> {
         self.scan_extents(root_ids, &TreeSearchConfig::default())
+    }
+
+    /// Scan metadata extents and attribute tree blocks to `root_ids`.
+    ///
+    /// Reads filesystem geometry for `nodesize` from `BTRFS_IOC_FS_INFO`.
+    pub fn scan_metadata_extents(
+        &self,
+        root_ids: &[u64],
+        config: &TreeSearchConfig,
+    ) -> Result<MetadataScan, BtrfsError> {
+        let fs_info = self.fs_info()?;
+        metadata::scan_metadata_extents(self.fd(), root_ids, fs_info.nodesize, config)
     }
 
     /// Scan extents while capturing filesystem generation before and after.
