@@ -7,6 +7,8 @@ description = "Core scanner and extent-sharing engine for lastref, a read-only B
 repository = "https://github.com/Raina-Hardik/lastref-core"
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.192"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
