@@ -18,6 +18,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::index::{self, IndexError};
 use crate::model::Index;
 use crate::scan::scan_mountpoint;
+use crate::snapshot::DEFAULT_TIMESHIFT_CONFIG_PATH;
 
 /// Default Btrfs mountpoint to scan.
 pub const DEFAULT_MOUNTPOINT: &str = "/";
@@ -70,6 +71,14 @@ pub struct ScanArgs {
         default_value = DEFAULT_SNAPPER_CONFIG_DIR
     )]
     pub snapper_config_dir: PathBuf,
+
+    /// Timeshift config file or directory
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = DEFAULT_TIMESHIFT_CONFIG_PATH
+    )]
+    pub timeshift_config: PathBuf,
 }
 
 /// Where `--output` asks the index to go.
@@ -104,6 +113,7 @@ fn parse_output_target(value: &str) -> Result<OutputTarget, String> {
 pub struct ScanRequest {
     pub mountpoint: PathBuf,
     pub snapper_config_dir: PathBuf,
+    pub timeshift_config: PathBuf,
 }
 
 impl ScanRequest {
@@ -111,6 +121,7 @@ impl ScanRequest {
         Self {
             mountpoint: args.mountpoint.clone(),
             snapper_config_dir: args.snapper_config_dir.clone(),
+            timeshift_config: args.timeshift_config.clone(),
         }
     }
 }
@@ -309,12 +320,14 @@ impl Scanner for SystemScanner {
     fn scan(&self, request: &ScanRequest) -> Result<Box<dyn IndexDocument>, CliError> {
         check_root(current_euid())?;
         validate_mountpoint(&request.mountpoint)?;
-        let result =
-            scan_mountpoint(&request.mountpoint, &request.snapper_config_dir).map_err(|error| {
-                CliError::ScanFailed {
-                    message: error.to_string(),
-                }
-            })?;
+        let result = scan_mountpoint(
+            &request.mountpoint,
+            &request.snapper_config_dir,
+            &request.timeshift_config,
+        )
+        .map_err(|error| CliError::ScanFailed {
+            message: error.to_string(),
+        })?;
         for warning in &result.warnings {
             eprintln!("warning: {warning}");
         }
@@ -511,6 +524,10 @@ mod tests {
             args.snapper_config_dir,
             PathBuf::from("/etc/snapper/configs")
         );
+        assert_eq!(
+            args.timeshift_config,
+            PathBuf::from(DEFAULT_TIMESHIFT_CONFIG_PATH)
+        );
         assert_eq!(args.output, None);
     }
 
@@ -525,6 +542,8 @@ mod tests {
             "/tmp/index.jsonl",
             "--snapper-config-dir",
             "/tmp/snapper-configs",
+            "--timeshift-config",
+            "/tmp/timeshift.json",
         ]);
         assert_eq!(args.mountpoint, PathBuf::from("/mnt/btrfs"));
         assert_eq!(
@@ -535,6 +554,7 @@ mod tests {
             args.snapper_config_dir,
             PathBuf::from("/tmp/snapper-configs")
         );
+        assert_eq!(args.timeshift_config, PathBuf::from("/tmp/timeshift.json"));
     }
 
     #[test]
@@ -637,6 +657,8 @@ mod tests {
             "/mnt/btrfs",
             "--snapper-config-dir",
             "/tmp/snapper",
+            "--timeshift-config",
+            "/tmp/timeshift.json",
         ]);
         let scanner = FakeScanner::ok();
         let writer = FakeWriter::default();
@@ -650,6 +672,10 @@ mod tests {
             .expect("scanner received request");
         assert_eq!(request.mountpoint, PathBuf::from("/mnt/btrfs"));
         assert_eq!(request.snapper_config_dir, PathBuf::from("/tmp/snapper"));
+        assert_eq!(
+            request.timeshift_config,
+            PathBuf::from("/tmp/timeshift.json")
+        );
     }
 
     #[test]
@@ -786,6 +812,7 @@ mod tests {
         let request = ScanRequest {
             mountpoint: PathBuf::from("/"),
             snapper_config_dir: PathBuf::from(DEFAULT_SNAPPER_CONFIG_DIR),
+            timeshift_config: PathBuf::from(DEFAULT_TIMESHIFT_CONFIG_PATH),
         };
         let result = SystemScanner.scan(&request);
         match current_euid() {

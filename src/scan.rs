@@ -1,5 +1,5 @@
-//! End-to-end read-only scan orchestration: Snapper discovery + Btrfs extent
-//! accounting -> in-memory [`Index`].
+//! End-to-end read-only scan orchestration: Snapper/Timeshift discovery +
+//! Btrfs extent accounting -> in-memory [`Index`].
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -7,9 +7,13 @@ use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::btrfs::{Btrfs, BtrfsError, TreeSearchConfig};
+use crate::btrfs::{Btrfs, BtrfsError, TreeSearchConfig, subvol_info_fd};
 use crate::model::{Filesystem, GroupingError, Index, LiveRoot, Snapshot, Totals};
-use crate::snapshot::{ResolvedSubvolume, SnapperError, SubvolumeResolver, discover_snapper};
+use crate::snapshot::{
+    DEFAULT_TIMESHIFT_CONFIG_PATH, LEGACY_TIMESHIFT_CONFIG_PATH, ResolvedSubvolume,
+    SnapperDiscovery, SnapperError, SubvolumeResolver, TimeshiftDiscovery, discover_snapper,
+    discover_timeshift,
+};
 
 /// Result of one scan: a ready-to-write index plus non-fatal warnings.
 #[derive(Debug, Clone)]
@@ -60,17 +64,29 @@ impl From<GroupingError> for ScanError {
     }
 }
 
-struct BtrfsSubvolumeResolver;
+struct BtrfsSubvolumeResolver {
+    expected_fs_uuid: String,
+}
 
 impl SubvolumeResolver for BtrfsSubvolumeResolver {
     fn resolve_path(&self, path: &Path) -> Result<Option<ResolvedSubvolume>, SnapperError> {
-        match Btrfs::subvol_info(path) {
-            Ok(info) => Ok(Some(ResolvedSubvolume {
-                root_id: info.treeid,
-                parent_root_id: (info.parent_id != 0).then_some(info.parent_id),
-                parent_uuid: info.parent_uuid,
-                read_only: info.readonly,
-            })),
+        match Btrfs::open(path) {
+            Ok(fs) => {
+                let fs_info = fs
+                    .fs_info()
+                    .map_err(|error| SnapperError::resolver(path, error.to_string()))?;
+                if !fs_info.uuid.eq_ignore_ascii_case(&self.expected_fs_uuid) {
+                    return Ok(None);
+                }
+                let info = subvol_info_fd(fs.fd())
+                    .map_err(|error| SnapperError::resolver(path, error.to_string()))?;
+                Ok(Some(ResolvedSubvolume {
+                    root_id: info.treeid,
+                    parent_root_id: (info.parent_id != 0).then_some(info.parent_id),
+                    parent_uuid: info.parent_uuid,
+                    read_only: info.readonly,
+                }))
+            }
             Err(BtrfsError::Io { source, .. })
                 if matches!(
                     source.kind(),
@@ -84,13 +100,97 @@ impl SubvolumeResolver for BtrfsSubvolumeResolver {
     }
 }
 
+fn should_discover_timeshift(config_path: &Path) -> bool {
+    if config_path.exists() {
+        return true;
+    }
+    config_path == Path::new(DEFAULT_TIMESHIFT_CONFIG_PATH)
+        && Path::new(LEGACY_TIMESHIFT_CONFIG_PATH).exists()
+}
+
+struct MergedDiscoveries {
+    live_roots: Vec<LiveRoot>,
+    snapshots: Vec<Snapshot>,
+    warnings: Vec<String>,
+}
+
+fn merge_discoveries(
+    snapper: SnapperDiscovery,
+    timeshift: TimeshiftDiscovery,
+    known_roots: &BTreeSet<u64>,
+) -> MergedDiscoveries {
+    let mut warnings = snapper.warnings;
+    warnings.extend(timeshift.warnings);
+
+    let mut live_roots: Vec<LiveRoot> = Vec::new();
+    let mut live_ids: BTreeSet<u64> = BTreeSet::new();
+    for live in snapper.live_roots.into_iter().chain(timeshift.live_roots) {
+        if !known_roots.contains(&live.root_id) {
+            warnings.push(format!(
+                "live root id {} ('{}') is not present in the scanned filesystem; skipping",
+                live.root_id, live.path
+            ));
+            continue;
+        }
+        if live_ids.insert(live.root_id) {
+            live_roots.push(live);
+        }
+    }
+
+    let mut snapshots: Vec<Snapshot> = Vec::new();
+    let mut snapshot_ids: BTreeSet<String> = BTreeSet::new();
+    let mut snapshot_root_ids: BTreeSet<u64> = BTreeSet::new();
+    for snapshot in snapper.snapshots.into_iter().chain(timeshift.snapshots) {
+        if !known_roots.contains(&snapshot.root_id) {
+            warnings.push(format!(
+                "snapshot '{}' root id {} is not present in the scanned filesystem; skipping",
+                snapshot.id, snapshot.root_id
+            ));
+            continue;
+        }
+        if live_ids.contains(&snapshot.root_id) {
+            warnings.push(format!(
+                "snapshot '{}' root id {} collides with a live root; skipping",
+                snapshot.id, snapshot.root_id
+            ));
+            continue;
+        }
+        if snapshot_ids.contains(&snapshot.id) {
+            warnings.push(format!(
+                "duplicate snapshot id '{}' (root id {}); skipping",
+                snapshot.id, snapshot.root_id
+            ));
+            continue;
+        }
+        if !snapshot_root_ids.insert(snapshot.root_id) {
+            warnings.push(format!(
+                "duplicate snapshot root id {} ('{}'); skipping",
+                snapshot.root_id, snapshot.id
+            ));
+            continue;
+        }
+        snapshot_ids.insert(snapshot.id.clone());
+        snapshots.push(snapshot);
+    }
+
+    live_roots.sort_by_key(|root| root.root_id);
+    snapshots.sort_by(|a, b| a.root_id.cmp(&b.root_id).then_with(|| a.id.cmp(&b.id)));
+
+    MergedDiscoveries {
+        live_roots,
+        snapshots,
+        warnings,
+    }
+}
+
 /// Maximum number of full scan attempts before returning a stale index.
 pub const MAX_SCAN_ATTEMPTS: usize = 3;
 
-/// Scan `mountpoint` and build a JSONL v1 index for the Snapper-visible roots.
+/// Scan `mountpoint` and build a JSONL v1 index for Snapper/Timeshift-visible
+/// roots.
 ///
-/// Scope is exactly the Snapper-configured live source root(s) plus their
-/// snapshots. Unrelated subvolumes are not owners; their data shows up in the
+/// Scope is each configured manager's live source root(s) plus their snapshots.
+/// Unrelated subvolumes are not owners; their data shows up in the
 /// `unexplained_data_bytes` bucket instead.
 ///
 /// A stale attempt (generation changed anywhere across discovery, extent
@@ -102,10 +202,11 @@ pub const MAX_SCAN_ATTEMPTS: usize = 3;
 pub fn scan_mountpoint(
     mountpoint: &Path,
     snapper_config_dir: &Path,
+    timeshift_config: &Path,
 ) -> Result<ScanResult, ScanError> {
     let fs = Btrfs::open(mountpoint)?;
     scan_with_retries(MAX_SCAN_ATTEMPTS, |_attempt| {
-        scan_once(&fs, mountpoint, snapper_config_dir)
+        scan_once(&fs, mountpoint, snapper_config_dir, timeshift_config)
     })
 }
 
@@ -147,59 +248,27 @@ fn scan_once(
     fs: &Btrfs,
     mountpoint: &Path,
     snapper_config_dir: &Path,
+    timeshift_config: &Path,
 ) -> Result<ScanResult, ScanError> {
-    // Capture the generation before root enumeration and Snapper discovery so a
-    // Snapshot created while discovering paths cannot be missed silently.
+    // Capture the generation before root enumeration and snapshot discovery so
+    // a snapshot created while discovering paths cannot be missed silently.
     let fs_info_start = fs.fs_info()?;
     let root_tree = fs.root_tree()?;
+    let resolver = BtrfsSubvolumeResolver {
+        expected_fs_uuid: fs_info_start.uuid.clone(),
+    };
 
-    let discovery = discover_snapper(snapper_config_dir, &BtrfsSubvolumeResolver);
-    let mut warnings = discovery.warnings;
-
-    let mut live_roots: Vec<LiveRoot> = Vec::new();
-    let mut live_ids: BTreeSet<u64> = BTreeSet::new();
-    for live in discovery.live_roots {
-        if !root_tree.contains(live.root_id) {
-            warnings.push(format!(
-                "live root id {} ('{}') is not present in the scanned filesystem; skipping",
-                live.root_id, live.path
-            ));
-            continue;
-        }
-        if live_ids.insert(live.root_id) {
-            live_roots.push(live);
-        }
-    }
-
-    let mut snapshots: Vec<Snapshot> = Vec::new();
-    let mut snapshot_ids: BTreeSet<u64> = BTreeSet::new();
-    for snapshot in discovery.snapshots {
-        if !root_tree.contains(snapshot.root_id) {
-            warnings.push(format!(
-                "snapshot '{}' root id {} is not present in the scanned filesystem; skipping",
-                snapshot.id, snapshot.root_id
-            ));
-            continue;
-        }
-        if live_ids.contains(&snapshot.root_id) {
-            warnings.push(format!(
-                "snapshot '{}' root id {} collides with a live root; skipping",
-                snapshot.id, snapshot.root_id
-            ));
-            continue;
-        }
-        if !snapshot_ids.insert(snapshot.root_id) {
-            warnings.push(format!(
-                "duplicate snapshot root id {} ('{}'); skipping",
-                snapshot.root_id, snapshot.id
-            ));
-            continue;
-        }
-        snapshots.push(snapshot);
-    }
-
-    live_roots.sort_by_key(|root| root.root_id);
-    snapshots.sort_by(|a, b| a.root_id.cmp(&b.root_id).then_with(|| a.id.cmp(&b.id)));
+    let snapper_discovery = discover_snapper(snapper_config_dir, &resolver);
+    let timeshift_discovery = if should_discover_timeshift(timeshift_config) {
+        discover_timeshift(timeshift_config, &resolver)
+    } else {
+        TimeshiftDiscovery::default()
+    };
+    let known_roots: BTreeSet<u64> = root_tree.root_ids().collect();
+    let merged = merge_discoveries(snapper_discovery, timeshift_discovery, &known_roots);
+    let mut warnings = merged.warnings;
+    let live_roots = merged.live_roots;
+    let snapshots = merged.snapshots;
 
     let owner_ids: Vec<u64> = live_roots
         .iter()
@@ -468,6 +537,115 @@ mod tests {
 
         assert_eq!(attempts, 1);
         assert!(error.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn merge_discoveries_combines_managers_and_dedupes_roots_and_ids() {
+        let known_roots: BTreeSet<u64> = [256, 257, 258, 259, 260].into_iter().collect();
+        let snapshot = |id: &str, root_id: u64| Snapshot {
+            id: id.to_string(),
+            root_id,
+            parent_root_id: None,
+            source_root_id: None,
+            parent_uuid: None,
+            path: format!("/snap/{id}"),
+            manager: "test".to_string(),
+            config: None,
+            display_name: root_id.to_string(),
+            timestamp: None,
+            description: None,
+        };
+        let snapper = SnapperDiscovery {
+            live_roots: vec![
+                LiveRoot {
+                    root_id: 256,
+                    path: "/".to_string(),
+                },
+                LiveRoot {
+                    root_id: 999,
+                    path: "/missing".to_string(),
+                },
+            ],
+            snapshots: vec![
+                snapshot("snapper:root:1", 258),
+                snapshot("snapper:root:2", 256),
+                snapshot("snapper:root:3", 258),
+            ],
+            warnings: vec!["snapper warning".to_string()],
+        };
+        let timeshift = TimeshiftDiscovery {
+            live_roots: vec![
+                LiveRoot {
+                    root_id: 256,
+                    path: "/".to_string(),
+                },
+                LiveRoot {
+                    root_id: 257,
+                    path: "/home".to_string(),
+                },
+            ],
+            snapshots: vec![
+                snapshot("timeshift:timeshift:2026-12-29_18-00-00:@", 259),
+                snapshot("timeshift:timeshift:2026-12-29_18-00-00:@home", 260),
+                snapshot("snapper:root:1", 258),
+            ],
+            warnings: vec!["timeshift warning".to_string()],
+        };
+
+        let merged = merge_discoveries(snapper, timeshift, &known_roots);
+
+        assert_eq!(
+            merged
+                .live_roots
+                .iter()
+                .map(|root| root.root_id)
+                .collect::<Vec<_>>(),
+            vec![256, 257]
+        );
+        assert_eq!(
+            merged
+                .snapshots
+                .iter()
+                .map(|snapshot| snapshot.root_id)
+                .collect::<Vec<_>>(),
+            vec![258, 259, 260]
+        );
+        assert!(
+            merged
+                .warnings
+                .iter()
+                .any(|w| w.contains("snapper warning"))
+        );
+        assert!(
+            merged
+                .warnings
+                .iter()
+                .any(|w| w.contains("timeshift warning"))
+        );
+        assert!(
+            merged
+                .warnings
+                .iter()
+                .any(|w| w.contains("not present in the scanned filesystem"))
+        );
+        assert!(
+            merged
+                .warnings
+                .iter()
+                .any(|w| w.contains("collides with a live root"))
+        );
+        assert!(
+            merged
+                .warnings
+                .iter()
+                .any(|w| w.contains("duplicate snapshot root id 258"))
+        );
+        assert!(
+            merged
+                .warnings
+                .iter()
+                .any(|w| w.contains("duplicate snapshot id 'snapper:root:1'"))
+        );
     }
 
     #[test]
