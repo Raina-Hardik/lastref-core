@@ -23,7 +23,18 @@ CI runs:
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace --all-targets`
 
-Run the same checks locally before opening a PR.
+Run the same checks locally before opening a PR. With [mise](https://mise.jdx.dev/):
+
+- `mise run fmt` — formatting check
+- `mise run lint` — clippy with warnings denied
+- `mise run test` — full test suite
+- `mise run check` — all of the above (root-free)
+- `mise run proof` — throwaway-image proof harness (VM or local root; see
+  [docs/proof.md](docs/proof.md))
+- `mise run tag vX.Y.Z` — tag and push a release from clean synchronized master
+
+Design decisions and measured proof/performance results are in
+[docs/decisions.md](docs/decisions.md).
 
 ## Pull requests
 
