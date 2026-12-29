@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::btrfs::{Btrfs, BtrfsError, TreeSearchConfig, subvol_info_fd};
-use crate::model::{Filesystem, GroupingError, Index, LiveRoot, Snapshot, Totals};
+use crate::model::{FileDetail, Filesystem, GroupingError, Index, LiveRoot, Snapshot, Totals};
 use crate::snapshot::{
     DEFAULT_TIMESHIFT_CONFIG_PATH, LEGACY_TIMESHIFT_CONFIG_PATH, ResolvedSubvolume,
     SnapperDiscovery, SnapperError, SubvolumeResolver, TimeshiftDiscovery, discover_snapper,
@@ -231,10 +231,17 @@ pub fn scan_mountpoint(
     mountpoint: &Path,
     snapper_config_dir: &Path,
     timeshift_config: &Path,
+    detail: bool,
 ) -> Result<ScanResult, ScanError> {
     let fs = Btrfs::open(mountpoint)?;
     scan_with_retries(MAX_SCAN_ATTEMPTS, |_attempt| {
-        scan_once(&fs, mountpoint, snapper_config_dir, timeshift_config)
+        scan_once(
+            &fs,
+            mountpoint,
+            snapper_config_dir,
+            timeshift_config,
+            detail,
+        )
     })
 }
 
@@ -277,6 +284,7 @@ fn scan_once(
     mountpoint: &Path,
     snapper_config_dir: &Path,
     timeshift_config: &Path,
+    detail: bool,
 ) -> Result<ScanResult, ScanError> {
     // Capture the generation before root enumeration and snapshot discovery so
     // a snapshot created while discovering paths cannot be missed silently.
@@ -323,23 +331,63 @@ fn scan_once(
         warnings.push(warning);
     }
 
-    let mount_scan = fs.scan_grouped(&owner_ids, &TreeSearchConfig::default())?;
+    let config = TreeSearchConfig::default();
+    let (data_groups, accounted_data_bytes, data_stats, detail_extents) = if detail {
+        let extent_scan = fs.scan_extents(&owner_ids, &config)?;
+        let accounted = extent_scan.accounted_data_bytes();
+        let groups = extent_scan.groups()?;
+        let stats = extent_scan.stats.clone();
+        (groups, accounted, stats, Some(extent_scan.extents))
+    } else {
+        let scan = fs.scan_grouped(&owner_ids, &config)?;
+        (scan.groups, scan.accounted_data_bytes, scan.stats, None)
+    };
+
+    let metadata_scan = fs.scan_metadata_extents(&owner_ids, &config)?;
+    let accounted_metadata_bytes = metadata_scan.accounted_bytes;
+
+    let mut detail_missing_extent_refs = 0u64;
+    let files: Vec<FileDetail> = if let Some(extents) = detail_extents {
+        let detail_scan = fs.scan_file_details(&owner_ids, &extents, &config)?;
+        detail_missing_extent_refs = detail_scan.stats.missing_extent_refs;
+        if detail_missing_extent_refs > 0 {
+            warnings.push(format!(
+                "detail scan found {detail_missing_extent_refs} referenced file extent(s) missing from the resolved extent map"
+            ));
+        }
+        detail_scan
+            .files
+            .into_iter()
+            .map(|entry| FileDetail {
+                root_id: entry.root_id,
+                path: entry.path,
+                bytes: entry.bytes,
+                exclusive_bytes: entry.exclusive_bytes,
+                shared_bytes: entry.shared_bytes,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let usage = fs.space_usage()?;
-    // Latest generation observation, after discovery, extent scan, and usage.
+    // Latest generation observation, after discovery, extent/detail/metadata scans, and usage.
     let fs_info_end = fs.fs_info()?;
 
-    let accounted_data_bytes = mount_scan.accounted_data_bytes;
-    let stats = &mount_scan.stats;
+    let stats = &data_stats;
     let generation_start = fs_info_start.generation;
     let generation_end = fs_info_end.generation;
     let generation_changed = generation_start != generation_end;
     let accounted_exceeds_used = accounted_data_bytes > usage.data_used_bytes;
+    let metadata_exceeds_used = accounted_metadata_bytes > usage.metadata_used_bytes;
     let stale = generation_changed
         || stats.missing_count > 0
         || stats.non_data_items > 0
         || stats.ref_length_conflicts > 0
         || stats.length_mismatch_count > 0
-        || accounted_exceeds_used;
+        || accounted_exceeds_used
+        || metadata_exceeds_used
+        || detail_missing_extent_refs > 0;
 
     if generation_changed {
         warnings.push(format!(
@@ -383,8 +431,17 @@ fn scan_once(
             usage.data_used_bytes
         ));
     }
+    if metadata_exceeds_used {
+        warnings.push(format!(
+            "accounted metadata bytes ({accounted_metadata_bytes}) exceed filesystem metadata used ({}); index marked stale",
+            usage.metadata_used_bytes
+        ));
+    }
 
     let unexplained_data_bytes = usage.data_used_bytes.saturating_sub(accounted_data_bytes);
+    let unexplained_metadata_bytes = usage
+        .metadata_used_bytes
+        .saturating_sub(accounted_metadata_bytes);
     let mountpoint_string = std::fs::canonicalize(mountpoint)
         .unwrap_or_else(|_| mountpoint.to_path_buf())
         .to_string_lossy()
@@ -407,12 +464,12 @@ fn scan_once(
             data_used_bytes: usage.data_used_bytes,
             metadata_used_bytes: usage.metadata_used_bytes,
             system_used_bytes: usage.system_used_bytes,
-            accounted_metadata_bytes: 0,
-            unexplained_metadata_bytes: usage.metadata_used_bytes,
+            accounted_metadata_bytes,
+            unexplained_metadata_bytes,
         },
-        groups: mount_scan.groups,
-        metadata_groups: Vec::new(),
-        files: Vec::new(),
+        groups: data_groups,
+        metadata_groups: metadata_scan.groups,
+        files,
     };
 
     Ok(ScanResult { index, warnings })

@@ -890,7 +890,7 @@ def stabilize_usage(
 
 
 # ---------------------------------------------------------------------------
-# Index parsing/validation (mirrors the JSONL v1 schema)
+# Index parsing/validation (mirrors the JSONL v2 schema)
 # ---------------------------------------------------------------------------
 
 HEADER_REQUIRED = {
@@ -926,8 +926,19 @@ TOTALS_KEYS = {
     "data_used_bytes",
     "metadata_used_bytes",
     "system_used_bytes",
+    "accounted_metadata_bytes",
+    "unexplained_metadata_bytes",
 }
 GROUP_KEYS = {"kind", "owners", "bytes"}
+METADATA_GROUP_KEYS = {"kind", "owners", "bytes"}
+FILE_KEYS = {
+    "kind",
+    "root_id",
+    "path",
+    "bytes",
+    "exclusive_bytes",
+    "shared_bytes",
+}
 
 
 @dataclasses.dataclass
@@ -937,6 +948,8 @@ class IndexInfo:
     live_roots: List[dict]
     totals: dict
     groups: List[Tuple[Tuple[int, ...], int]]
+    metadata_groups: List[Tuple[Tuple[int, ...], int]]
+    files: List[dict]
     fsid: str = ""
     generation: int = 0
 
@@ -1032,7 +1045,7 @@ def parse_and_validate_index(path: Path) -> IndexInfo:
         raise _fail(line_no, f"first record kind must be 'header', got {header['kind']!r}")
     if header["format"] != "lastref-index":
         raise _fail(line_no, f"unsupported format {header['format']!r}")
-    if header["version"] != 1 or isinstance(header["version"], bool):
+    if header["version"] != 2 or isinstance(header["version"], bool):
         raise _fail(line_no, f"unsupported index version {header['version']!r}")
     _str_field(header, "scanned_at", "header", line_no)
 
@@ -1093,46 +1106,113 @@ def parse_and_validate_index(path: Path) -> IndexInfo:
         )
 
     known_owners = snapshot_roots | live_ids
-    groups: List[Tuple[Tuple[int, ...], int]] = []
-    seen_owner_sets: Set[Tuple[int, ...]] = set()
-    accounted = 0
-    for line_no, raw_group in parsed_records[1:]:
-        group = _check_object(raw_group, "group record", line_no)
-        _check_keys(group, GROUP_KEYS, (), "group record", line_no)
-        if group["kind"] != "group":
-            raise _fail(line_no, f"unknown record kind {group['kind']!r}")
-        owners_raw = group["owners"]
+
+    def parse_owners_and_bytes(
+        record: dict,
+        context: str,
+        record_line: int,
+        seen: Set[Tuple[int, ...]],
+    ) -> Tuple[Tuple[int, ...], int]:
+        owners_raw = record["owners"]
         if not isinstance(owners_raw, list) or not owners_raw:
-            raise _fail(line_no, "group.owners must be a non-empty list")
+            raise _fail(record_line, f"{context}.owners must be a non-empty list")
         owners: List[int] = []
         for owner_idx, owner in enumerate(owners_raw):
             if isinstance(owner, bool) or not isinstance(owner, int) or owner < 0:
                 raise _fail(
-                    line_no,
-                    f"group.owners[{owner_idx}] must be a non-negative integer",
+                    record_line,
+                    f"{context}.owners[{owner_idx}] must be a non-negative integer",
                 )
             if owner > 2**64 - 1:
-                raise _fail(line_no, f"group.owners[{owner_idx}] is out of u64 range")
+                raise _fail(
+                    record_line,
+                    f"{context}.owners[{owner_idx}] is out of u64 range",
+                )
             owners.append(owner)
         if len(set(owners)) != len(owners):
-            raise _fail(line_no, "group.owners contains duplicate root ids")
+            raise _fail(record_line, f"{context}.owners contains duplicate root ids")
         if owners != sorted(owners):
-            raise _fail(line_no, "group.owners must be strictly increasing")
+            raise _fail(record_line, f"{context}.owners must be strictly increasing")
         for owner in owners:
             if owner not in known_owners:
-                raise _fail(line_no, f"group references unknown owner root id {owner}")
+                raise _fail(
+                    record_line, f"{context} references unknown owner root id {owner}"
+                )
         owner_tuple = tuple(owners)
-        if owner_tuple in seen_owner_sets:
-            raise _fail(line_no, f"duplicate group for owners {list(owner_tuple)}")
-        seen_owner_sets.add(owner_tuple)
-        bytes_value = _uint_field(group, "bytes", "group", line_no)
-        accounted += bytes_value
-        groups.append((owner_tuple, bytes_value))
+        if owner_tuple in seen:
+            raise _fail(
+                record_line, f"duplicate {context} for owners {list(owner_tuple)}"
+            )
+        seen.add(owner_tuple)
+        bytes_value = _uint_field(record, "bytes", context, record_line)
+        return owner_tuple, bytes_value
+
+    groups: List[Tuple[Tuple[int, ...], int]] = []
+    seen_owner_sets: Set[Tuple[int, ...]] = set()
+    metadata_groups: List[Tuple[Tuple[int, ...], int]] = []
+    seen_metadata_owner_sets: Set[Tuple[int, ...]] = set()
+    files: List[dict] = []
+    seen_file_keys: Set[Tuple[int, str]] = set()
+    accounted = 0
+    accounted_metadata = 0
+    for line_no, raw_record in parsed_records[1:]:
+        record = _check_object(raw_record, "record", line_no)
+        kind = record.get("kind")
+        if kind == "group":
+            _check_keys(record, GROUP_KEYS, (), "group record", line_no)
+            owner_tuple, bytes_value = parse_owners_and_bytes(
+                record, "group", line_no, seen_owner_sets
+            )
+            accounted += bytes_value
+            groups.append((owner_tuple, bytes_value))
+        elif kind == "metadata_group":
+            _check_keys(record, METADATA_GROUP_KEYS, (), "metadata_group record", line_no)
+            owner_tuple, bytes_value = parse_owners_and_bytes(
+                record, "metadata_group", line_no, seen_metadata_owner_sets
+            )
+            accounted_metadata += bytes_value
+            metadata_groups.append((owner_tuple, bytes_value))
+        elif kind == "file":
+            _check_keys(record, FILE_KEYS, (), "file record", line_no)
+            root_id = _uint_field(record, "root_id", "file", line_no)
+            if root_id not in known_owners:
+                raise _fail(line_no, f"file references unknown root id {root_id}")
+            path = _str_field(record, "path", "file", line_no)
+            if not path.startswith("/") or "\x00" in path:
+                raise _fail(line_no, "file.path must be a non-empty absolute path without NUL")
+            bytes_value = _uint_field(record, "bytes", "file", line_no)
+            exclusive = _uint_field(record, "exclusive_bytes", "file", line_no)
+            shared = _uint_field(record, "shared_bytes", "file", line_no)
+            if exclusive + shared != bytes_value:
+                raise _fail(
+                    line_no,
+                    "file.bytes must equal exclusive_bytes + shared_bytes",
+                )
+            key = (root_id, path)
+            if key in seen_file_keys:
+                raise _fail(line_no, f"duplicate file record for root {root_id} path {path!r}")
+            seen_file_keys.add(key)
+            files.append(
+                {
+                    "root_id": root_id,
+                    "path": path,
+                    "bytes": bytes_value,
+                    "exclusive_bytes": exclusive,
+                    "shared_bytes": shared,
+                }
+            )
+        else:
+            raise _fail(line_no, f"unknown record kind {kind!r}")
 
     if accounted != totals["accounted_data_bytes"]:
         raise ProofError(
             f"index totals.accounted_data_bytes is {totals['accounted_data_bytes']}, "
             f"but groups sum to {accounted}"
+        )
+    if accounted_metadata != totals["accounted_metadata_bytes"]:
+        raise ProofError(
+            f"index totals.accounted_metadata_bytes is {totals['accounted_metadata_bytes']}, "
+            f"but metadata groups sum to {accounted_metadata}"
         )
     if not fs["stale"]:
         expected_used = accounted + totals["unexplained_data_bytes"]
@@ -1141,6 +1221,12 @@ def parse_and_validate_index(path: Path) -> IndexInfo:
                 f"index totals.data_used_bytes is {totals['data_used_bytes']}, "
                 f"but accounted + unexplained is {expected_used}"
             )
+        expected_metadata_used = accounted_metadata + totals["unexplained_metadata_bytes"]
+        if expected_metadata_used != totals["metadata_used_bytes"]:
+            raise ProofError(
+                f"index totals.metadata_used_bytes is {totals['metadata_used_bytes']}, "
+                f"but accounted metadata + unexplained is {expected_metadata_used}"
+            )
 
     return IndexInfo(
         header=header,
@@ -1148,6 +1234,8 @@ def parse_and_validate_index(path: Path) -> IndexInfo:
         live_roots=live_roots,
         totals=totals,
         groups=groups,
+        metadata_groups=metadata_groups,
+        files=files,
         fsid=fs["uuid"].lower(),
     )
 
@@ -1561,6 +1649,7 @@ def run_scan(
     timeshift_config: Optional[Path] = None,
     snapper_config_dir: Optional[Path] = None,
     output_path: Optional[Path] = None,
+    detail: bool = False,
 ) -> str:
     cmd = [
         str(binary),
@@ -1572,6 +1661,8 @@ def run_scan(
     ]
     if timeshift_config is not None:
         cmd.extend(["--timeshift-config", str(timeshift_config)])
+    if detail:
+        cmd.append("--detail")
     cmd.extend(["--output", str(output_path or fx.index_path)])
     result = run(cmd, check=False, timeout=300)
     if result.returncode != 0:
@@ -1701,16 +1792,37 @@ def run_snapper_case(
         )
 
         log(f"[{case_name}] running lastref scan")
+        use_detail = case_name == "snapper-single-1"
         if default_timeshift_config_absent():
-            run_scan(fx, binary)
+            run_scan(fx, binary, detail=use_detail)
         else:
             # Dedicated proof VM has no Timeshift config; on a host with one,
             # point explicitly at a nonexistent path so this stays Snapper-only.
-            run_scan(fx, binary, timeshift_config=fx.workdir / "absent-timeshift.json")
+            run_scan(
+                fx,
+                binary,
+                timeshift_config=fx.workdir / "absent-timeshift.json",
+                detail=use_detail,
+            )
 
         check_scan_read_only(fx, baseline.sample, "scan")
 
         index = parse_and_validate_index(fx.index_path)
+        if use_detail:
+            live_plain = [
+                entry
+                for entry in index.files
+                if entry["root_id"] == roots.live and entry["path"] == "/plain.bin"
+            ]
+            if not index.files or not live_plain:
+                raise ProofError(
+                    "--detail scan produced no /plain.bin record for live root "
+                    f"{roots.live}; got {len(index.files)} file records"
+                )
+            log(
+                f"[{case_name}] detail ok: {len(index.files)} file record(s), "
+                f"live /plain.bin bytes={live_plain[0]['bytes']}"
+            )
         snapshot_by_num = validate_index_against_fixture(
             index, roots, baseline.sample, read_superblock_info(fx.image)[1]
         )

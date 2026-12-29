@@ -79,6 +79,10 @@ pub struct ScanArgs {
         default_value = DEFAULT_TIMESHIFT_CONFIG_PATH
     )]
     pub timeshift_config: PathBuf,
+
+    /// Include per-file data attribution detail records in the index
+    #[arg(long)]
+    pub detail: bool,
 }
 
 /// Where `--output` asks the index to go.
@@ -114,6 +118,7 @@ pub struct ScanRequest {
     pub mountpoint: PathBuf,
     pub snapper_config_dir: PathBuf,
     pub timeshift_config: PathBuf,
+    pub detail: bool,
 }
 
 impl ScanRequest {
@@ -122,6 +127,7 @@ impl ScanRequest {
             mountpoint: args.mountpoint.clone(),
             snapper_config_dir: args.snapper_config_dir.clone(),
             timeshift_config: args.timeshift_config.clone(),
+            detail: args.detail,
         }
     }
 }
@@ -324,6 +330,7 @@ impl Scanner for SystemScanner {
             &request.mountpoint,
             &request.snapper_config_dir,
             &request.timeshift_config,
+            request.detail,
         )
         .map_err(|error| CliError::ScanFailed {
             message: error.to_string(),
@@ -528,6 +535,7 @@ mod tests {
             args.timeshift_config,
             PathBuf::from(DEFAULT_TIMESHIFT_CONFIG_PATH)
         );
+        assert!(!args.detail);
         assert_eq!(args.output, None);
     }
 
@@ -544,6 +552,7 @@ mod tests {
             "/tmp/snapper-configs",
             "--timeshift-config",
             "/tmp/timeshift.json",
+            "--detail",
         ]);
         assert_eq!(args.mountpoint, PathBuf::from("/mnt/btrfs"));
         assert_eq!(
@@ -555,6 +564,7 @@ mod tests {
             PathBuf::from("/tmp/snapper-configs")
         );
         assert_eq!(args.timeshift_config, PathBuf::from("/tmp/timeshift.json"));
+        assert!(args.detail);
     }
 
     #[test]
@@ -659,6 +669,7 @@ mod tests {
             "/tmp/snapper",
             "--timeshift-config",
             "/tmp/timeshift.json",
+            "--detail",
         ]);
         let scanner = FakeScanner::ok();
         let writer = FakeWriter::default();
@@ -676,6 +687,7 @@ mod tests {
             request.timeshift_config,
             PathBuf::from("/tmp/timeshift.json")
         );
+        assert!(request.detail);
     }
 
     #[test]
@@ -813,6 +825,7 @@ mod tests {
             mountpoint: PathBuf::from("/"),
             snapper_config_dir: PathBuf::from(DEFAULT_SNAPPER_CONFIG_DIR),
             timeshift_config: PathBuf::from(DEFAULT_TIMESHIFT_CONFIG_PATH),
+            detail: false,
         };
         let result = SystemScanner.scan(&request);
         match current_euid() {
