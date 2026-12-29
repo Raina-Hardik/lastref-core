@@ -1,6 +1,6 @@
 # Decisions and measured results
 
-This is the short decision log for `lastref-core` v0.3.0, kept alongside the
+This is the short decision log for `lastref-core` v0.4.0, kept alongside the
 code so future milestones know why the current design looks the way it does.
 The longer planning draft lives outside the repository.
 
@@ -134,11 +134,45 @@ The longer planning draft lives outside the repository.
 - **Dependencies:** `clap` (derive), `serde` (derive), `serde_json`, `libc`;
   dev-only `tempfile`. Added via `cargo add`.
 
+## Selection optimizer (v0.4)
+
+- **API:** `src/optimize.rs` provides `fewest_snapshots_to_free` and
+  `_with_options`, returning `SelectionSuggestion { snapshot_root_ids,
+  freed_bytes, exact }` or `OptimizeError::Unreachable { max_freeable_bytes }`.
+  Pure std/model code; no I/O or new dependencies.
+- **Semantics:** target 0 => empty exact selection; otherwise candidates are
+  sorted snapshot root ids appearing in positive-byte freeable groups (all
+  owners snapshots; live/unknown-containing and zero-byte groups ignored to
+  match `Index::freed_bytes`). Result ordering is deterministic: fewest
+  snapshots, then greatest freed bytes, then lexicographically smallest sorted
+  root-id list.
+- **Exact solver:** iterative deepening on cardinality with branch-and-bound
+  and admissible pruning (remaining candidate count, optimistic freeable-group
+  bound, best-freed/lexicographic bounds), `u128` internal accumulation with
+  saturation-safe `u64` output. Default budget `DEFAULT_MAX_SEARCH_NODES =
+  1_000_000`; `OptimizeOptions { max_search_nodes }` can tune.
+- **Fallback:** if the node budget is exhausted before proving optimality,
+  deterministic greedy selection (largest marginal freed bytes, tie smaller
+  root id; can add zero-marginal candidate to unlock synergy) reaches a
+  reachable target and reports `exact: false`. Unreachable targets computed via
+  `Index::freed_bytes(all snapshots)`.
+- **Verification:** randomized brute-force agreement on small indexes (≤8
+  snapshots), synergy pairs, tie-breaks, live/unknown/duplicate/zero groups,
+  budget fallback determinism, saturation, fixture results, 50-snapshot/
+  99-group medium case, zero-byte-candidate regression test.
+- **Scope warning:** scans now warn when user subvolumes exist outside
+  Snapper/Timeshift scope (excluding snapshot placement parents such as
+  `.snapshots`), naming sample root ids/names and the shared-data over-promise
+  caveat. Proof harness permits only this expected warning on fixtures with
+  nested out-of-scope subvolumes while rejecting any other scanner stderr;
+  proof remains 9/9 exact.
+
 ## Module boundaries
 
 - `src/model.rs`: pure owners/groups/selection/grouping math.
 - `src/index.rs`: JSONL v1 schema, validation, compact/pretty writers, atomic
   file writer.
+- `src/optimize.rs`: pure fewest-snapshots freed-space optimizer.
 - `src/btrfs/`: `ioctl`, `tree_search`, `decode`, `roots`, `scan` (low-level
   read-only Btrfs access; v0.2 adds `CompactOwners`/`OwnerSetInterner` and
   the streaming grouped scanner `scan_grouped`/`GroupedScan` behind
@@ -253,8 +287,7 @@ The longer planning draft lives outside the repository.
 
 ## Deferred / future
 
-- Per-file/folder detail index extension.
-- "Fewest snapshots to free X" optimizer on top of the same index.
+- Per-file/folder detail index extension (optional JSONL schema extension).
 - UI/TUI integration in their own repositories.
 - Multi-device/RAID physical accounting and additional snapshot managers.
 - Exhaustive metadata extent attribution (metadata/unexplained buckets stay
