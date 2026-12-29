@@ -1,0 +1,7 @@
+[package]
+name = "lastref-core"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Core scanner and extent-sharing engine for lastref, a read-only Btrfs snapshot space explorer."
+repository = "https://github.com/Raina-Hardik/lastref-core"
