@@ -31,12 +31,16 @@ The longer planning draft lives outside the repository.
   Inline extents and holes are not data-extent accounting; compressed,
   preallocated, reflinked, and partially referenced extents are counted once
   per `bytenr` with owners deduplicated.
-- **Concurrency:** the filesystem generation is read before/after scanning
-  and accounting. If it changes, referenced extents go missing, or the
-  accounted data exceeds `SPACE_INFO` data used, the index is marked
-  `stale: true` and warnings are printed to stderr. Quiescent scans stay
-  `stale: false`. A retry policy/frozen snapshot is intentionally not built
-  for v0.1.
+- **Concurrency (v0.2):** the filesystem generation is captured before
+  Snapper discovery/root enumeration and again after the extent scan and
+  usage read. The whole discovery+validation+scan attempt is retried up to
+  `MAX_SCAN_ATTEMPTS = 3` total attempts when stale (generation change,
+  missing/non-data extents, length/ref conflicts, or accounted > data used).
+  Non-fatal Snapper discovery warnings do not trigger retries. If every
+  attempt is stale, the final index is returned with `stale: true` and a
+  warning that says how many attempts were made. Errors abort immediately;
+  the loop is strictly bounded. Quiescent scans stay `stale: false` on the
+  first attempt.
 
 ## Owners, selection, and scope
 
@@ -94,7 +98,9 @@ The longer planning draft lives outside the repository.
 - `src/index.rs`: JSONL v1 schema, validation, compact/pretty writers, atomic
   file writer.
 - `src/btrfs/`: `ioctl`, `tree_search`, `decode`, `roots`, `scan` (low-level
-  read-only Btrfs access).
+  read-only Btrfs access; v0.2 adds `CompactOwners`/`OwnerSetInterner` and
+  the streaming grouped scanner `scan_grouped`/`GroupedScan` behind
+  `Btrfs::scan_grouped`).
 - `src/snapshot/`: Snapper config/info.xml parsers and resolver-trait-based
   discovery; Timeshift can be added later as a separate module.
 - `src/scan.rs`: orchestration from mountpoint + Snapper configs to `Index`.
@@ -137,9 +143,9 @@ The longer planning draft lives outside the repository.
 
 - **`sempre` (read-only, Snapper 0.13.0, single device, `/` on subvolume
   `/root` id 256, `.snapshots` id 258, six snapshots):** scanned with the
-  static musl v0.1.0 binary.
-  - Wall time: **8.13 s**; user 2.35 s, sys 5.28 s; max RSS **547,348 KiB**
-    (~535 MiB) in the first measured run on an active system.
+  static musl binary.
+  - v0.1 run wall time: **8.13 s**; user 2.35 s, sys 5.28 s; max RSS
+    **547,348 KiB** (~535 MiB) on an active system.
   - Index: live root 256 + snapshots 3090/3712/3736/3760/3774/3775; 29 owner
     groups; accounted 375,389,622,272 bytes; data used 375,390,326,784;
     unexplained 704,512 bytes; metadata used 3,837,755,392; system 81,920.
@@ -151,6 +157,20 @@ The longer planning draft lives outside the repository.
 - **VM proof fixture:** no measurable scan bottleneck at fixture scale; the
   proof run's per-case stabilization is ~0.5 s dominated by forced Btrfs
   commit/cleaner, not scanning.
+- **v0.2 hardening measurement on `sempre` (read-only, static musl):**
+
+  | Build | Peak RSS | Wall time | Notes |
+  | --- | ---: | ---: | --- |
+  | v0.1.0 (`0b3f0ad`) | 547,712 KiB (~535 MiB) | 7.56 s | 1 stale attempt (3 missing extents) |
+  | v0.2 (`fe64913`) | 78,240 KiB (~76 MiB) | 22.31 s | 3 stale attempts due active writes; ~7.4 s per attempt |
+
+  Peak RSS dropped ~7× via `CompactOwners` (4 inline owners + Vec spill) and
+  owner-set interning: per-extent reference entries store a small set id
+  instead of a `Vec<u64>` allocation, and the grouped scan accumulates bytes
+  per owner set instead of building an intermediate `Vec<Extent>`. Wall time
+  per attempt is comparable; the longer total is purely the bounded 3-attempt
+  retry against an actively changing filesystem. `mise run proof` still passes
+  5/5 with exact 0-byte data deltas.
 - **M0 prototype context:** Python prototype on `sempre` read the full extent
   tree (~2.04M items, ~1995 V2 ioctls, ~169 MB copied) in ~4 s; the Rust v0.1
   scanner performs the full Snapper-scoped scan in ~8 s including all root

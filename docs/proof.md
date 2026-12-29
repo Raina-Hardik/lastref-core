@@ -264,9 +264,10 @@ difference):
 | pair-1-2 | {1,2} | 180,224 | 180,224 | 0 | 32,768 |
 | all | {1,2,3} | 258,048 | 258,048 | 0 | 49,152 |
 
-Every case reported `unexplained_data_bytes = 32,768` (the out-of-scope nested
-subvolume) and the scanner read-only check passed (usage and generation
-unchanged). If any future case fails, inspect the index groups and the real
-versus predicted bytes before accepting; do not widen the tolerance silently.
-The 4 KiB ceiling is the tentative hard cap, with exact 0-byte matches
-expected on this crafted fixture.
+All cases reported `unexplained_data_bytes = 32,768` (the out-of-scope nested
+subvolume) and passed the scanner read-only check (usage and generation
+unchanged). Re-run after the v0.2.0 hardening changes (bounded stale retries +
+compact grouped scanner): still 5/5 exact 0-byte match. If any future case
+fails, inspect the index groups and the real versus predicted bytes before
+accepting; do not widen the tolerance silently. The 4 KiB ceiling is the
+tentative hard cap, with exact 0-byte matches expected on this crafted fixture.
