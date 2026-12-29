@@ -7,6 +7,7 @@
 //! unprivileged.
 
 pub mod decode;
+pub mod detail;
 pub mod ioctl;
 pub mod roots;
 pub mod scan;
@@ -21,6 +22,9 @@ pub use decode::{
     DecodeError, ExtentItem, FileExtent, FileExtentKind, InlineRef, RootItem, RootRef,
     decode_extent_item_header, decode_file_extent, decode_inline_refs, decode_root_item,
     decode_root_ref, format_uuid, optional_uuid, uuid_is_zero,
+};
+pub use detail::{
+    DetailScan, DetailScanStats, FileDetailEntry, scan_file_details, scan_file_details_with_io,
 };
 pub use ioctl::{
     BTRFS_FS_INFO_REQUESTED_FLAGS, BtrfsError, FeaturesArgs, FsInfoArgs, GetSubvolInfoArgs,
@@ -120,6 +124,17 @@ impl Btrfs {
         config: &TreeSearchConfig,
     ) -> Result<ExtentScan, BtrfsError> {
         scan::scan_extents(self.fd(), root_ids, config)
+    }
+
+    /// Scan per-file data attribution for `root_ids` using already-resolved
+    /// data extents (for example `ExtentScan::extents`).
+    pub fn scan_file_details(
+        &self,
+        root_ids: &[u64],
+        extents: &[crate::model::Extent],
+        config: &TreeSearchConfig,
+    ) -> Result<DetailScan, BtrfsError> {
+        detail::scan_file_details(self.fd(), root_ids, extents, config)
     }
 
     /// Scan data extents using the default search configuration.
