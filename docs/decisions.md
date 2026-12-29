@@ -1,6 +1,6 @@
 # Decisions and measured results
 
-This is the short decision log for `lastref-core` v0.1.0, kept alongside the
+This is the short decision log for `lastref-core` v0.3.0, kept alongside the
 code so future milestones know why the current design looks the way it does.
 The longer planning draft lives outside the repository.
 
@@ -44,10 +44,10 @@ The longer planning draft lives outside the repository.
 
 ## Owners, selection, and scope
 
-- **Owners** are Btrfs root ids plus classification. v0.1 scope is the
-  Snapper-configured live source root(s) plus their snapshots. Live roots are
-  never selectable. Internal Btrfs roots and unrelated subvolumes are out of
-  scope.
+- **Owners** are Btrfs root ids plus classification. Scope is each configured
+  manager's live source root(s) plus its snapshots (Snapper and Timeshift
+  Btrfs mode as of v0.3). Live roots are never selectable. Internal Btrfs
+  roots and unrelated subvolumes are out of scope.
 - **Freed-space rule:** a group is freed only when every owner is a snapshot
   in the selection; live roots and out-of-scope subvolumes keep data
   allocated. Unknown/live ids passed to `Index::freed_bytes` have no effect.
@@ -70,6 +70,47 @@ The longer planning draft lives outside the repository.
 - Live source roots are included even when no snapshots exist yet. Numeric
   directories without `info.xml` and pseudo snapshot 0 are ignored.
 
+## Timeshift discovery (v0.3)
+
+- **Research evidence:** current `linuxmint/timeshift` source
+  (`Main.vala`, `Snapshot.vala`, `SnapshotRepo.vala`, `Subvolume.vala`),
+  original `teejee2008/timeshift` archive, installed package `timeshift
+  24.01.1` in the proof VM, and real loopback Btrfs snapshot tests in the VM.
+- **Config:** `/etc/timeshift/timeshift.json` (legacy `/etc/timeshift.json`
+  fallback; template `/etc/timeshift/default.json`). JSON object with mostly
+  string values: `btrfs_mode` (`"true"`/`"false"`), `backup_device_uuid`,
+  `include_btrfs_home` / `include_btrfs_home_for_backup`, schedule flags,
+  counts, excludes. There is no `snapshot_device` field; Btrfs mode uses the
+  system root disk. Rsync-mode configs are skipped with a warning.
+- **Storage layout:** `<top-level-mount>/timeshift-btrfs/snapshots/<dirname>/`
+  for Btrfs mode (rsync uses `timeshift/snapshots`). Snapshot directory names
+  are local wall-clock `YYYY-MM-DD_HH-MM-SS`; `info.json` `"created"` is Unix
+  epoch seconds UTC and authoritative, with directory-name interpretation as
+  UTC fallback plus warning.
+- **Snapshot roots:** direct subdirectories `@` and optionally `@home`.
+  `info.json` carries `created`, `sys-uuid`, `type`, `tags`, `comments`,
+  `live`, `subvolumes`. **Real Timeshift snapshots are writable** (`btrfs
+  subvolume snapshot` without `-r`), so discovery accepts read-only or
+  writable distinct subvolumes rather than skipping every real snapshot.
+- **Layout independence:** discovery reads mountinfo to locate the top-level
+  storage mount (or a mount at `timeshift-btrfs` / its `snapshots` directory)
+  and live source mounts by normalized root `@`/`@home`, not by a hardcoded
+  mountpoint. No `timeshift` CLI/daemon or `btrfs` subprocess is invoked.
+  **Caveat:** the top-level tree (or storage mount) must be visible in the
+  mount namespace; if only a subvolume mount such as `/` on `/@` is visible,
+  live roots are discovered with a warning but snapshots cannot be read.
+- **Multi-root snapshots:** index v1 has one root id per `Snapshot`, so each
+  physical Timeshift root (`@`, `@home`) is one entry sharing `manager =
+  "timeshift"`, `config`, `display_name` (snapshot directory name), UTC
+  `timestamp`, and `description`; ids are
+  `timeshift:<config>:<display_name>:<subvol>`. Consumers must group by
+  `(manager, config, display_name)` and select all roots in the group together
+  when deleting that Timeshift snapshot.
+- Integration validates resolved paths against the scanned filesystem UUID
+  before trusting root ids, merges Snapper + Timeshift roots with dedupe and
+  collision warnings, and silently skips a missing default Timeshift config
+  when no legacy config exists (explicit missing path warns).
+
 ## Index format and CLI
 
 - **JSONL v1** (plain text, one JSON record per line): header record plus
@@ -81,6 +122,7 @@ The longer planning draft lives outside the repository.
   `accounted_data_bytes`, `unexplained_data_bytes`, `data_used_bytes`,
   `metadata_used_bytes`, `system_used_bytes`.
 - **CLI:** `lastref scan` with `--mountpoint`, `--output`, `--snapper-config-dir`,
+  `--timeshift-config` (file or directory, default `/etc/timeshift/timeshift.json`),
   and global `--dry-run`. No output => pretty stdout; `--output -` => compact
   stdout; `--output FILE` => compact JSONL written atomically via temp file in
   the same directory then rename. `--dry-run` never creates/overwrites files.
@@ -101,9 +143,11 @@ The longer planning draft lives outside the repository.
   read-only Btrfs access; v0.2 adds `CompactOwners`/`OwnerSetInterner` and
   the streaming grouped scanner `scan_grouped`/`GroupedScan` behind
   `Btrfs::scan_grouped`).
-- `src/snapshot/`: Snapper config/info.xml parsers and resolver-trait-based
-  discovery; Timeshift can be added later as a separate module.
-- `src/scan.rs`: orchestration from mountpoint + Snapper configs to `Index`.
+- `src/snapshot/`: Snapper config/info.xml parsers + `snapper.rs`, Timeshift
+  config/info.json parsers + `timeshift.rs`, shared resolver trait/error
+  boundary; future managers add a separate module.
+- `src/scan.rs`: orchestration from mountpoint + Snapper/Timeshift configs to
+  `Index`.
 - `src/cli.rs` / `src/bin/lastref.rs`: argument parsing, output policy,
   root/mountpoint validation, scanner/file-writer wiring.
 - `src/xdg.rs`: XDG path resolution helper.
@@ -128,16 +172,39 @@ The longer planning draft lives outside the repository.
 
   | Case | Selection | Predicted | Actual data delta | Diff | Metadata delta | System delta |
   | --- | --- | ---: | ---: | ---: | ---: | ---: |
-  | single-1 | {1} | 147,456 | 147,456 | 0 | 16,384 | 0 |
-  | single-2 | {2} | 16,384 | 16,384 | 0 | 16,384 | 0 |
-  | single-3 | {3} | 20,480 | 20,480 | 0 | 16,384 | 0 |
-  | pair-1-2 | {1,2} | 180,224 | 180,224 | 0 | 32,768 | 0 |
-  | all | {1,2,3} | 258,048 | 258,048 | 0 | 49,152 | 0 |
+  | snapper-single-1 | {1} | 147,456 | 147,456 | 0 | 16,384 | 0 |
+  | snapper-single-2 | {2} | 16,384 | 16,384 | 0 | 16,384 | 0 |
+  | snapper-single-3 | {3} | 20,480 | 20,480 | 0 | 16,384 | 0 |
+  | snapper-pair-1-2 | {1,2} | 180,224 | 180,224 | 0 | 32,768 | 0 |
+  | snapper-all | {1,2,3} | 258,048 | 258,048 | 0 | 49,152 | 0 |
 
   All cases reported `unexplained_data_bytes = 32,768` (the out-of-scope
   nested subvolume) and passed the scanner read-only check (usage and
   generation unchanged). Fixture baseline data used was 438,272 bytes;
-  accounted scoped data was 405,504 bytes.
+  accounted scoped data was 405,504 bytes. Re-run after hardening (v0.2):
+  still 5/5 exact.
+- **v0.3 Timeshift proof run (2026-12-29, VM `lastref-proof`):** `mise run
+  proof` now runs 5 Snapper + 4 Timeshift cases = **9/9 exact 0-byte matches**.
+  Timeshift fixtures use a real layout: top-level `subvolid=5` mount storing
+  `timeshift-btrfs/snapshots`, separate `@` and `@home` mounts, writable
+  snapshot roots (`btrfs subvolume snapshot` without `-r`), `timeshift.json`
+  in a temp config (file and directory forms), and `info.json` metadata whose
+  UTC `created` epochs intentionally differ from the wall-clock directory
+  names; each snapshot has writable `@` and `@home` roots and is selected by
+  grouping all roots with the same `(manager, config, display_name)`:
+
+  | Case | Selection | Predicted | Actual data delta | Diff | Metadata delta | Unexplained |
+  | --- | --- | ---: | ---: | ---: | ---: | ---: |
+  | timeshift-single-1 | {1} | 180,224 | 180,224 | 0 | 32,768 | 32,768 |
+  | timeshift-single-2 | {2} | 32,768 | 32,768 | 0 | 32,768 | 32,768 |
+  | timeshift-pair-1-2 | {1,2} | 262,144 | 262,144 | 0 | 65,536 | 32,768 |
+  | timeshift-all | {1,2,3} | 413,696 | 413,696 | 0 | 98,304 | 32,768 |
+
+  All Timeshift cases also validate live/snapshot root ids against
+  `btrfs inspect-internal rootid`, `timeshift:...` ids, UTC timestamps from
+  `created`, source roots, totals, `stale=false`, exact unexplained bytes,
+  and isolation from Snapper discovery; read-only checks and cleanup
+  (including SIGTERM mid-fixture) passed.
 
 ## Real-world validation and performance
 
@@ -151,9 +218,16 @@ The longer planning draft lives outside the repository.
     unexplained 704,512 bytes; metadata used 3,837,755,392; system 81,920.
   - The scan marked the index `stale: true` with warnings because background
     writes/Snapper activity changed the filesystem generation or left a few
-    referenced extents without a matching extent item during the pass. Reruns
-    on a quieter filesystem are the documented v0.1 behavior; no writes were
-    made by the scanner.
+    referenced extents without a matching extent item during the pass. v0.2
+    now retries up to 3 total attempts before returning a stale index; no
+    writes were made by the scanner.
+- **Timeshift real-layout validation (VM, 2026-12-29):** with a real
+  `timeshift 24.01.1` package installed and a throwaway loopback Btrfs image,
+  discovery wired to the real `Btrfs::subvol_info` resolver found live roots
+  256/257 (`@`/`@home`) and snapshot roots 258/259 (`@`/`@home`, parent id 5)
+  with 0 warnings, parent UUIDs populated, and `info.json` `created` epoch
+  resolving to UTC despite local wall-clock directory names. Loop devices,
+  mounts, and temp dirs cleaned afterward.
 - **VM proof fixture:** no measurable scan bottleneck at fixture scale; the
   proof run's per-case stabilization is ~0.5 s dominated by forced Btrfs
   commit/cleaner, not scanning.
@@ -179,10 +253,9 @@ The longer planning draft lives outside the repository.
 
 ## Deferred / future
 
-- Timeshift discovery (separate manager module after Snapper proof path).
 - Per-file/folder detail index extension.
 - "Fewest snapshots to free X" optimizer on top of the same index.
 - UI/TUI integration in their own repositories.
-- Multi-device/RAID physical accounting and broader manager support.
-- Exhaustive metadata extent attribution (v0.1 keeps metadata/unexplained
-  buckets).
+- Multi-device/RAID physical accounting and additional snapshot managers.
+- Exhaustive metadata extent attribution (metadata/unexplained buckets stay
+  separate).
