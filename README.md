@@ -11,9 +11,11 @@ compute the freed space for any selection without rescanning.
 
 ## Status
 
-v0.1.0 — usable read-only Snapper scanner. The proof harness on a throwaway
-Btrfs image matches predicted freed data bytes against actual `Data used`
-deltas exactly (0 bytes difference across all tested selections).
+v0.2.0 — usable read-only Snapper scanner with bounded stale-scan retries
+and a compact grouped extent scanner (~7× lower peak memory than v0.1 on a
+real root filesystem). The proof harness on a throwaway Btrfs image matches
+predicted freed data bytes against actual `Data used` deltas exactly (0 bytes
+difference across all tested selections).
 
 ## Scope (v0.1)
 
@@ -107,10 +109,11 @@ Following lines are groups:
 {"kind":"group","owners":[256,257],"bytes":4096}
 ```
 
-`filesystem.stale` becomes `true` (with stderr warnings) if the filesystem
-generation changed during the scan or extent metadata was inconsistent; rerun
-on a quieter filesystem for a clean point-in-time index. Unknown newer format
-versions are rejected clearly.
+`filesystem.stale` becomes `true` (with stderr warnings) if every bounded
+scan attempt saw the filesystem generation change or extent metadata was
+inconsistent. By default the scanner retries up to 3 total attempts to obtain
+a clean point-in-time index; rerun on a quieter filesystem if it still reports
+stale. Unknown newer format versions are rejected clearly.
 
 ### XDG paths
 
@@ -132,8 +135,10 @@ config/state/cache paths follow the XDG Base Directory specification under
   to snapshots in v0.1; `metadata_used_bytes` / `system_used_bytes` are
   reported separately and `unexplained_data_bytes` is the remainder of
   `data_used_bytes - accounted_data_bytes`.
-- Concurrent filesystem changes can make a scan stale; v0.1 marks the index
-  stale and warns rather than retrying forever.
+- Concurrent filesystem changes can make all bounded retry attempts stale;
+  v0.2 retries up to 3 total attempts (re-running discovery, root validation
+  and extent scan) and then marks the index stale with warnings rather than
+  waiting forever.
 - Multi-device/RAID physical accounting and exact metadata attribution are
   deferred.
 
