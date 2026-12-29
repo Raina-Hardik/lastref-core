@@ -11,20 +11,25 @@ compute the freed space for any selection without rescanning.
 
 ## Status
 
-v0.2.0 — usable read-only Snapper scanner with bounded stale-scan retries
-and a compact grouped extent scanner (~7× lower peak memory than v0.1 on a
-real root filesystem). The proof harness on a throwaway Btrfs image matches
-predicted freed data bytes against actual `Data used` deltas exactly (0 bytes
-difference across all tested selections).
+v0.3.0 — read-only Snapper + Timeshift Btrfs snapshot scanner with bounded
+stale-scan retries and a compact grouped extent scanner (~7× lower peak
+memory than v0.1 on a real root filesystem). The proof harness on throwaway
+Btrfs images matches predicted freed data bytes against actual `Data used`
+deltas exactly (0 bytes difference across all 9 Snapper + Timeshift cases).
 
-## Scope (v0.1)
+## Scope
 
 - Read-only. It never deletes snapshots or subvolumes; it only reports.
 - Runs as a root-only scanner (`CAP_SYS_ADMIN` is required for Btrfs tree
   search) and writes an index to a file or stdout, so it works over SSH.
-- Snapshot manager: **Snapper** only in v0.1. Timeshift is planned next.
+- Snapshot managers: **Snapper** and **Timeshift** (Btrfs mode). Other
+  managers are deferred; Timeshift rsync mode is skipped with a warning.
+  Timeshift multi-root snapshots (`@` + `@home`) are represented as one
+  `Snapshot` entry per physical Btrfs root sharing the same `manager`,
+  `config`, `display_name`, and `timestamp`; select/group them together when
+  deleting that Timeshift snapshot.
 - Single-device Btrfs logical allocated bytes are accounted. Multi-device /
-  RAID physical-space accounting is out of scope for v0.1.
+  RAID physical-space accounting is out of scope for v0.3.
 - Data extents are attributed exactly. Metadata, inline data, and data in
   out-of-scope subvolumes are reported separately as `unexplained` /
   `metadata` buckets, not claimed as freed snapshot data.
@@ -34,10 +39,14 @@ difference across all tested selections).
 ## How it works
 
 1. Reads Snapper configs from `/etc/snapper/configs/*` and
-   `<SUBVOLUME>/.snapshots/<num>/info.xml` directly (no `snapper` CLI/daemon).
-2. Resolves the configured live source root and snapshot paths to Btrfs root
-   ids via `GET_SUBVOL_INFO` ioctls and the root tree, independent of any
-   hardcoded subvolume layout.
+   `<SUBVOLUME>/.snapshots/<num>/info.xml`, and Timeshift config
+   `/etc/timeshift/timeshift.json` plus
+   `<top-level>/timeshift-btrfs/snapshots/<dir>/info.json`, directly (no
+   `snapper`/`timeshift` CLI or daemon).
+2. Resolves the configured live source roots and snapshot paths to Btrfs
+   root ids via `GET_SUBVOL_INFO` ioctls, mountinfo, and the root tree,
+   independent of any hardcoded subvolume layout. Resolved paths must belong
+   to the scanned filesystem UUID.
 3. Scans `EXTENT_DATA` items in only those Snapper-visible roots, collects
    referenced `bytenr`s once, then streams the Btrfs extent tree in one pass
    to resolve allocated data-extent lengths and flags.
@@ -87,6 +96,10 @@ Options:
   directory, then rename). `-` means compact JSONL to stdout.
 - `--snapper-config-dir DIR` — Snapper config directory (default
   `/etc/snapper/configs`); useful for tests/overrides.
+- `--timeshift-config PATH` — Timeshift config file or directory (default
+  `/etc/timeshift/timeshift.json`); legacy `/etc/timeshift.json` is used as
+  a fallback. If the default config is absent and no legacy config exists,
+  Timeshift discovery is skipped silently; an explicit missing path warns.
 - `--dry-run` — reserved global flag; prevents all file writes and still scans
   and pretty-prints to stdout.
 - `--help`, `--version`.
@@ -117,23 +130,34 @@ stale. Unknown newer format versions are rejected clearly.
 
 ### XDG paths
 
-v0.1 `scan` has no default output path: no file is written unless `--output`
+v0.3 `scan` has no default output path: no file is written unless `--output`
 is passed, and explicit `--output` paths are used literally. Future per-user
 config/state/cache paths follow the XDG Base Directory specification under
 `lastref/` (see `src/xdg.rs`); no legacy dot-directories are used.
 
 ## Limitations
 
-- Only Snapper-visible roots are owners: configured live roots plus their
-  snapshots. Unrelated subvolumes are not scanned or selectable.
+- Only Snapper/Timeshift-visible roots are owners: configured live roots plus
+  their snapshots. Unrelated subvolumes are not scanned or selectable.
+- **Timeshift top-level visibility:** Timeshift stores snapshots under the
+  Btrfs top-level subvolume at `timeshift-btrfs/snapshots/...`. Discovery
+  needs that top-level tree (or a mount of `timeshift-btrfs` / its
+  `snapshots` directory) visible in the mount namespace; if it is not, live
+  roots are still discovered with a warning but Timeshift snapshots may be
+  skipped for this version.
+- **Timeshift snapshots are writable:** real Timeshift uses
+  `btrfs subvolume snapshot` without `-r`, so Timeshift snapshot roots are
+  accepted whether read-only or writable. Timeshift `info.json` `created`
+  (Unix UTC) is authoritative; directory-name wall-clock fallback is warned
+  and interpreted as UTC.
 - **Out-of-scope sharing caveat:** if a scanned Snapper root shares an extent
   with a subvolume outside the Snapper scope (for example an unrelated
   subvolume with a reflink), lastref does not see that owner and can
   over-promise the space freed by deleting snapshots. Keep an eye on
   unexplained buckets and unscanned subvolumes in real-world use.
 - Metadata extents, inline data, and filesystem metadata are not attributed
-  to snapshots in v0.1; `metadata_used_bytes` / `system_used_bytes` are
-  reported separately and `unexplained_data_bytes` is the remainder of
+  to snapshots; `metadata_used_bytes` / `system_used_bytes` are reported
+  separately and `unexplained_data_bytes` is the remainder of
   `data_used_bytes - accounted_data_bytes`.
 - Concurrent filesystem changes can make all bounded retry attempts stale;
   v0.2 retries up to 3 total attempts (re-running discovery, root validation
