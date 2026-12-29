@@ -1,6 +1,6 @@
 # Decisions and measured results
 
-This is the short decision log for `lastref-core` v0.4.0, kept alongside the
+This is the short decision log for `lastref-core` v0.5.0, kept alongside the
 code so future milestones know why the current design looks the way it does.
 The longer planning draft lives outside the repository.
 
@@ -31,6 +31,37 @@ The longer planning draft lives outside the repository.
   Inline extents and holes are not data-extent accounting; compressed,
   preallocated, reflinked, and partially referenced extents are counted once
   per `bytenr` with owners deduplicated.
+- **Metadata extent attribution (v0.5):** a separate streaming pass over the
+  extent tree reads metadata tree-block items—skinny `METADATA_ITEM` (type
+  169, key offset is level, allocated length = filesystem `nodesize`, payload
+  header + inline refs) and non-skinny `EXTENT_ITEM` with `TREE_BLOCK` (key
+  offset is allocated length; payload is 24-byte header + 18-byte packed
+  `btrfs_tree_block_info` + inline refs, spliced for `decode_inline_refs`).
+  Verified owner rule on real VM images: `owners(block) = direct TREE_BLOCK_REF
+  roots ∪ ⋃ owners(SHARED_BLOCK_REF parent)`, solved with a deterministic
+  fixpoint/worklist handling multi-level chains, cycles, self-references, and
+  missing parents. Metadata extents with any owner outside the scanned roots
+  (including internal trees 1..5 and unrelated subvolumes) are excluded as
+  out-of-scope; unowned/unresolved/incomplete chains are counted, never
+  guessed. Attributed metadata is grouped by owner set into
+  `metadata_groups` and reported in `accounted_metadata_bytes`, never mixed
+  into data totals; `unexplained_metadata_bytes = metadata_used - accounted
+  metadata` (saturating; accounted > metadata_used marks stale).
+- **Per-file/folder detail (v0.5):** opt-in `--detail` scan reconstructs paths
+  in each scanned subvolume tree from `INODE_REF` (key `(child, 12,
+  parent_inode)`; value packed `{index: u64, name_len: u16, name}` records,
+  including multiple hardlink records) and `INODE_EXTREF` (type 13); root dir
+  inode 256 has an ignored self-ref `..`. Nested subvolumes appear as
+  `ROOT_ITEM` dir entries and are not crossed (separate tree ids). Paths are
+  resolved by iterative DFS with cycle/depth/path-length guards; hardlinks
+  emit one entry per path; non-UTF-8 names are lossily decoded; inline/hole
+  items are skipped. Per file: deduplicated allocated data bytes, exclusive
+  bytes (extent owner set exactly `{root_id}`) vs shared remainder. One
+  streaming tree pass per root; detail option uses the non-grouped extent scan
+  because it needs bytenr→owner sets, and is opt-in to keep default scans
+  memory/index sizes small. Only files with bytes > 0 are recorded; per-file
+  sums are not expected to equal total accounted extents (shared extents count
+  per referencing file/root, hardlinks repeat file bytes).
 - **Concurrency (v0.2):** the filesystem generation is captured before
   Snapper discovery/root enumeration and again after the extent scan and
   usage read. The whole discovery+validation+scan attempt is retried up to
@@ -113,17 +144,25 @@ The longer planning draft lives outside the repository.
 
 ## Index format and CLI
 
-- **JSONL v1** (plain text, one JSON record per line): header record plus
-  group records. Strict validation rejects unknown fields, duplicate ids,
-  unsorted/empty owners, unknown owner ids, duplicate groups, version != 1,
-  and inconsistent totals. Future schema versions fail clearly.
+- **JSONL v2 (v0.5; v1 still readable):** plain text, one JSON record per
+  line. Header record plus `group` (data), `metadata_group` (metadata), and
+  optional `file` (per-file detail) records. Strict validation rejects unknown
+  fields/kinds, duplicate ids/records, unsorted/empty owners, unknown owner
+  ids, invalid byte sums, version != 1/2, and inconsistent totals. Writing
+  always emits v2; reading v1 converts to v2 accounting (`accounted_metadata =
+  0`, `unexplained_metadata = metadata_used`, no metadata groups/files) and
+  rejects `metadata_group`/`file` records in v1.
 - Header fields include config-qualified snapshots with absolute paths,
   filesystem UUID/mountpoint/generation start-end/stale, and explicit buckets:
-  `accounted_data_bytes`, `unexplained_data_bytes`, `data_used_bytes`,
-  `metadata_used_bytes`, `system_used_bytes`.
+  data (`accounted_data_bytes`, `unexplained_data_bytes`, `data_used_bytes`),
+  metadata (`accounted_metadata_bytes`, `unexplained_metadata_bytes`,
+  `metadata_used_bytes`), and `system_used_bytes`. `file` records carry
+  `root_id`, absolute-in-subvolume `path`, `bytes`, `exclusive_bytes`,
+  `shared_bytes` (`bytes == exclusive + shared`).
 - **CLI:** `lastref scan` with `--mountpoint`, `--output`, `--snapper-config-dir`,
   `--timeshift-config` (file or directory, default `/etc/timeshift/timeshift.json`),
-  and global `--dry-run`. No output => pretty stdout; `--output -` => compact
+  `--detail` (opt-in file detail records), and global `--dry-run`. No output =>
+  pretty stdout; `--output -` => compact
   stdout; `--output FILE` => compact JSONL written atomically via temp file in
   the same directory then rename. `--dry-run` never creates/overwrites files.
   Errors go to stderr with non-zero exit; no delete/apply command exists.
@@ -170,13 +209,14 @@ The longer planning draft lives outside the repository.
 ## Module boundaries
 
 - `src/model.rs`: pure owners/groups/selection/grouping math.
-- `src/index.rs`: JSONL v1 schema, validation, compact/pretty writers, atomic
-  file writer.
-- `src/optimize.rs`: pure fewest-snapshots freed-space optimizer.
+- `src/index.rs`: JSONL v2 schema (v1 read compatibility), validation,
+  compact/pretty writers, atomic file writer.
+- `src/optimize.rs`: pure fewest-snapshots freed-space optimizer (data bytes).
 - `src/btrfs/`: `ioctl`, `tree_search`, `decode`, `roots`, `scan` (low-level
-  read-only Btrfs access; v0.2 adds `CompactOwners`/`OwnerSetInterner` and
+  read-only Btrfs access; `scan` adds `CompactOwners`/`OwnerSetInterner` and
   the streaming grouped scanner `scan_grouped`/`GroupedScan` behind
-  `Btrfs::scan_grouped`).
+  `Btrfs::scan_grouped`), `metadata.rs` (tree-block extent attribution),
+  `detail.rs` (per-file path/data attribution).
 - `src/snapshot/`: Snapper config/info.xml parsers + `snapper.rs`, Timeshift
   config/info.json parsers + `timeshift.rs`, shared resolver trait/error
   boundary; future managers add a separate module.
@@ -239,6 +279,28 @@ The longer planning draft lives outside the repository.
   `created`, source roots, totals, `stale=false`, exact unexplained bytes,
   and isolation from Snapper discovery; read-only checks and cleanup
   (including SIGTERM mid-fixture) passed.
+- **v0.5 metadata/detail validation (2026-12-29):**
+  - Proof harness updated to validate index v2: metadata group sums,
+    `accounted_metadata_bytes + unexplained_metadata_bytes ==
+    metadata_used_bytes` when not stale, and file record invariants. All 9
+    cases still pass exact 0-byte data deltas; `snapper-single-1` runs with
+    `--detail` and validates 33 file records including live root
+    `/plain.bin` = 65,536 bytes.
+  - Metadata module on a 1 GiB skinny-metadata VM fixture (live 256 +
+    snapshots 257/258, nodesize 4096): 1489 metadata items, 1576 inline refs,
+    `allocated_bytes_total = 6,098,944` matching extent-tree bytes used
+    exactly; SPACE_INFO metadata used 6,094,848 (known one-block difference);
+    attributed 1455 extents / 5,959,680 bytes with groups `[256]`,
+    `[256,257]`, `[256,257,258]`, `[256,258]`, `[257]`, `[258]`; 34 internal
+    out-of-scope extents (139,264 bytes) excluded. Non-skinny fixture (`-O
+    ^skinny-metadata`, nodesize 16384): 15 tree-block EXTENT_ITEMs,
+    `allocated_bytes_total = 245,760`, attributed 6 extents / 98,304 bytes,
+    9 internal out-of-scope extents excluded.
+  - Detail module on a real VM fixture with nested dirs, hardlinks, sparse and
+    inline files, compressed file and snapshot: 8 files with data / 10 path
+    entries (`/a/b/data.bin`, `/hardlink.bin` both 16,384 shared bytes;
+    `/compressed.bin` 4,096 on-disk; snapshot `/snap-only.bin` 8,192
+    exclusive; inline/hole skipped; nested subvolume absent).
 
 ## Real-world validation and performance
 
@@ -287,8 +349,13 @@ The longer planning draft lives outside the repository.
 
 ## Deferred / future
 
-- Per-file/folder detail index extension (optional JSONL schema extension).
 - UI/TUI integration in their own repositories.
-- Multi-device/RAID physical accounting and additional snapshot managers.
-- Exhaustive metadata extent attribution (metadata/unexplained buckets stay
-  separate).
+- Multi-device/RAID physical accounting and additional snapshot managers
+  (tracked as issues).
+- Improving Timeshift discovery without a visible top-level mount (tracked as
+  issue).
+- Inline file data and system data attribution; deeper per-file freeing math
+  (current detail records carry per-root bytes and exclusive/shared split;
+  folding by folder prefix is left to UI consumers).
+- Exhaustive metadata attribution of blocks shared with out-of-scope/internal
+  trees (currently excluded into unexplained metadata rather than guessed).

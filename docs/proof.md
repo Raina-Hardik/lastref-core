@@ -221,9 +221,13 @@ For each case the harness:
    the `timeshift.json` file across cases to cover both accepted forms).
 4. Re-measures usage/generation and fails if the scanner changed the
    filesystem in any way (read-only verification).
-5. Parses and strictly validates the JSONL v1 index (schema/fields, owner
-   consistency, group ordering/dedup, totals arithmetic, `stale=false`, no
-   unexpected scanner warnings).
+5. Parses and strictly validates the JSONL v2 index (schema/fields, owner
+   consistency, data/metadata group ordering/dedup and sums, file record
+   invariants, data and metadata totals arithmetic, `stale=false`, no
+   unexpected scanner warnings; only the expected unscanned-subvolume warning
+   is allowed on fixtures with nested out-of-scope roots).
+   `snapper-single-1` also runs with `--detail` and verifies non-empty file
+   records including live `/plain.bin` bytes.
 6. Verifies root ids and metadata:
    - Snapper: `btrfs inspect-internal rootid` for the live root and snapshots
      1/2/3; only those four roots are owners; `.snapshots` and `nested` roots
