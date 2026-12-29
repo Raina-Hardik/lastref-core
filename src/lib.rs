@@ -7,6 +7,7 @@
 pub mod cli;
 pub mod index;
 pub mod model;
+pub mod snapshot;
 pub mod xdg;
 
 pub use index::{
