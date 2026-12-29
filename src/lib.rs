@@ -3,6 +3,7 @@
 //! The crate provides:
 //!
 //! - [`model`]: owners, groups, and freed-space selection math
+//! - [`optimize`]: fewest-snapshots freed-space selection optimizer
 //! - [`index`]: versioned JSONL v1 index read/write and validation
 //! - [`btrfs`]: read-only Btrfs ioctls, tree search, root metadata, extent scan
 //! - [`snapshot`]: layout-independent Snapper config/`info.xml` discovery
@@ -14,6 +15,7 @@ pub mod btrfs;
 pub mod cli;
 pub mod index;
 pub mod model;
+pub mod optimize;
 pub mod scan;
 pub mod snapshot;
 pub mod xdg;
@@ -25,4 +27,8 @@ pub use index::{
 };
 pub use model::{
     Extent, Filesystem, Group, GroupingError, Index, LiveRoot, Snapshot, Totals, group_extents,
+};
+pub use optimize::{
+    DEFAULT_MAX_SEARCH_NODES, OptimizeError, OptimizeOptions, SelectionSuggestion,
+    fewest_snapshots_to_free, fewest_snapshots_to_free_with_options,
 };
