@@ -8,11 +8,14 @@
 //!
 //! # Selection semantics
 //!
-//! Only snapshots that appear in at least one potentially freeable group are
-//! candidates. A group is potentially freeable when it has a non-empty owner
-//! set and every owner is a known snapshot root id; live roots, unknown owner
-//! ids, and groups owned by any of them are never freed and are ignored for
-//! optimization. This matches [`Index::freed_bytes`] exactly.
+//! Only snapshots that appear in at least one positive-byte, potentially
+//! freeable group are candidates. A group is potentially freeable when it has
+//! a non-empty owner set and every owner is a known snapshot root id; live
+//! roots, unknown owner ids, and groups owned by any of them are never freed
+//! and are ignored for optimization. Zero-byte freeable groups cannot help
+//! reach a positive target (and `target_bytes == 0` returns an empty selection
+//! before candidate construction), so their owners are not candidates either.
+//! This matches [`Index::freed_bytes`] for all byte totals.
 //!
 //! Results are deterministic:
 //!
@@ -168,10 +171,10 @@ pub fn fewest_snapshots_to_free_with_options(
 /// Internal representation of potentially freeable groups over candidate
 /// indices.
 struct Prepared {
-    /// Sorted snapshot root ids appearing in at least one potentially
-    /// freeable group.
+    /// Sorted snapshot root ids appearing in at least one positive-byte,
+    /// potentially freeable group.
     candidates: Vec<u64>,
-    /// Bytes per potentially freeable group.
+    /// Bytes per positive-byte potentially freeable group.
     group_bytes: Vec<u64>,
     /// Initial number of unselected owners per group.
     initial_remaining: Vec<usize>,
@@ -188,7 +191,7 @@ impl Prepared {
         let mut candidate_set: BTreeSet<u64> = BTreeSet::new();
 
         for group in &index.groups {
-            if group.owners.is_empty() {
+            if group.owners.is_empty() || group.bytes == 0 {
                 continue;
             }
             let mut owners: BTreeSet<u64> = BTreeSet::new();
@@ -874,6 +877,41 @@ mod tests {
                 snapshot_root_ids: vec![102],
                 freed_bytes: 500,
                 exact: true,
+            }
+        );
+    }
+
+    #[test]
+    fn zero_byte_group_low_root_id_is_not_a_greedy_fallback_candidate() {
+        // 101 only appears in a zero-byte group and has a smaller root id than
+        // the needed positive-group snapshot 102. It must not be picked by
+        // greedy's root-id tie-break, and must not appear in the fallback.
+        let index = make_index(&[102, 101], &[], vec![group(&[101], 0), group(&[102], 500)]);
+        let fallback = fewest_snapshots_to_free_with_options(
+            &index,
+            500,
+            &OptimizeOptions {
+                max_search_nodes: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fallback,
+            SelectionSuggestion {
+                snapshot_root_ids: vec![102],
+                freed_bytes: 500,
+                exact: false,
+            }
+        );
+        assert_suggestion_consistent(&index, 500, &fallback);
+
+        // Reachability and max freeable bytes remain unchanged by zero-byte
+        // groups.
+        assert_eq!(index.freed_bytes([101, 102]), 500);
+        assert_eq!(
+            fewest_snapshots_to_free(&index, 501).unwrap_err(),
+            OptimizeError::Unreachable {
+                max_freeable_bytes: 500
             }
         );
     }
