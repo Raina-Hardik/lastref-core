@@ -14,7 +14,7 @@
 //!    than silently guessed; metadata (`METADATA_ITEM`, type 169) items are
 //!    ignored for data accounting.
 
-use std::collections::{BTreeSet, HashMap, hash_map::Entry};
+use std::collections::{BTreeSet, HashMap};
 use std::os::fd::{AsRawFd, RawFd};
 
 use super::decode::{FileExtentKind, decode_extent_item_header, decode_file_extent};
@@ -29,6 +29,170 @@ use super::tree_search::{
 use crate::model::{Extent, Group, GroupingError, group_extents};
 
 const SUBVOLUME_MIN_KEY: u64 = FIRST_FREE_OBJECTID;
+
+/// Number of owner root ids stored inline in a [`CompactOwners`] set before
+/// spilling to a heap-allocated `Vec`.
+pub const INLINE_OWNER_CAPACITY: usize = 4;
+
+/// Compact sorted, deduplicated set of owner root ids.
+///
+/// Most extents are referenced by only a handful of roots, so the common case
+/// is stored inline with no heap allocation. Larger owner sets transparently
+/// fall back to a `Vec<u64>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CompactOwners {
+    /// Inline storage for up to [`INLINE_OWNER_CAPACITY`] sorted owners.
+    Inline {
+        /// Number of valid entries in `owners`.
+        len: u8,
+        /// Sorted owner root ids.
+        owners: [u64; INLINE_OWNER_CAPACITY],
+    },
+    /// Heap storage for owner sets larger than [`INLINE_OWNER_CAPACITY`].
+    Heap(Vec<u64>),
+}
+
+impl Default for CompactOwners {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompactOwners {
+    /// Create an empty owner set.
+    pub const fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            owners: [0; INLINE_OWNER_CAPACITY],
+        }
+    }
+
+    /// Create an inline set containing exactly one owner.
+    pub const fn singleton(owner: u64) -> Self {
+        let mut owners = [0; INLINE_OWNER_CAPACITY];
+        owners[0] = owner;
+        Self::Inline { len: 1, owners }
+    }
+
+    /// Normalize an iterator of owners into sorted, deduplicated storage.
+    pub fn from_owners<I>(owners: I) -> Self
+    where
+        I: IntoIterator<Item = u64>,
+    {
+        let mut values: Vec<u64> = owners.into_iter().collect();
+        values.sort_unstable();
+        values.dedup();
+        Self::from_sorted_vec(values)
+    }
+
+    fn from_sorted_vec(values: Vec<u64>) -> Self {
+        if values.len() <= INLINE_OWNER_CAPACITY {
+            let mut owners = [0u64; INLINE_OWNER_CAPACITY];
+            owners[..values.len()].copy_from_slice(&values);
+            Self::Inline {
+                len: values.len() as u8,
+                owners,
+            }
+        } else {
+            Self::Heap(values)
+        }
+    }
+
+    /// Borrow the sorted owners as a slice.
+    pub fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { len, owners } => &owners[..usize::from(*len)],
+            Self::Heap(owners) => owners.as_slice(),
+        }
+    }
+
+    /// Number of owners.
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// True when no owners are present.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Largest (last) owner, when non-empty.
+    pub fn last(&self) -> Option<&u64> {
+        self.as_slice().last()
+    }
+
+    /// Insert `owner` while keeping the set sorted and deduplicated.
+    ///
+    /// Returns `true` when the owner was newly inserted and `false` when it was
+    /// already present.
+    pub fn insert(&mut self, owner: u64) -> bool {
+        match self {
+            Self::Inline { len, owners } => {
+                let used = usize::from(*len);
+                match owners[..used].binary_search(&owner) {
+                    Ok(_) => false,
+                    Err(index) if used < INLINE_OWNER_CAPACITY => {
+                        owners.copy_within(index..used, index + 1);
+                        owners[index] = owner;
+                        *len += 1;
+                        true
+                    }
+                    Err(index) => {
+                        let mut values = owners[..used].to_vec();
+                        values.insert(index, owner);
+                        *self = Self::Heap(values);
+                        true
+                    }
+                }
+            }
+            Self::Heap(owners) => match owners.binary_search(&owner) {
+                Ok(_) => false,
+                Err(index) => {
+                    owners.insert(index, owner);
+                    true
+                }
+            },
+        }
+    }
+}
+
+impl FromIterator<u64> for CompactOwners {
+    fn from_iter<I: IntoIterator<Item = u64>>(iter: I) -> Self {
+        Self::from_owners(iter)
+    }
+}
+
+/// Interner assigning a compact id to each distinct owner set seen while
+/// collecting extent references.
+///
+/// Ref-table entries then store a small integer id instead of a per-extent
+/// owner vector, eliminating millions of tiny heap allocations on large
+/// filesystems.
+#[derive(Debug, Default)]
+struct OwnerSetInterner {
+    sets: Vec<CompactOwners>,
+    ids: HashMap<CompactOwners, usize>,
+}
+
+impl OwnerSetInterner {
+    fn intern(&mut self, set: CompactOwners) -> usize {
+        if let Some(&id) = self.ids.get(&set) {
+            return id;
+        }
+        let id = self.sets.len();
+        self.ids.insert(set.clone(), id);
+        self.sets.push(set);
+        id
+    }
+
+    fn get(&self, id: usize) -> &CompactOwners {
+        &self.sets[id]
+    }
+
+    fn into_sets(self) -> Vec<CompactOwners> {
+        self.sets
+    }
+}
 
 /// Statistics collected during an extent scan.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -96,30 +260,31 @@ impl ExtentScan {
     }
 }
 
-#[derive(Debug, Clone)]
-struct RefEntry {
-    /// Sorted, deduplicated owner root ids (roots are scanned in ascending
-    /// order, so a simple last-element check dedupes repeated refs).
-    owners: Vec<u64>,
+/// Result of a scan that accumulates groups directly without retaining
+/// per-extent owner lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupedScan {
+    /// Deterministically ordered groups (sorted by owner list).
+    pub groups: Vec<Group>,
+    /// Sum of allocated bytes of all groups.
+    pub accounted_data_bytes: u64,
+    /// Scan counters and diagnostics.
+    pub stats: ExtentScanStats,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RefSlot {
     disk_num_bytes: u64,
+    owner_set: usize,
 }
 
-/// Scan data extents for `root_ids` using the real ioctl backend.
-pub fn scan_extents(
-    fd: RawFd,
-    root_ids: &[u64],
-    config: &TreeSearchConfig,
-) -> Result<ExtentScan, BtrfsError> {
-    scan_extents_with_io(fd, &SYSTEM_SEARCH_IO, root_ids, config)
+#[derive(Debug)]
+struct RefTable {
+    refs: HashMap<u64, RefSlot>,
+    sets: OwnerSetInterner,
 }
 
-/// Scan data extents for `root_ids` using an injected search backend.
-pub fn scan_extents_with_io(
-    fd: RawFd,
-    io: &dyn SearchIo,
-    root_ids: &[u64],
-    config: &TreeSearchConfig,
-) -> Result<ExtentScan, BtrfsError> {
+fn normalize_root_ids(root_ids: &[u64]) -> Result<Vec<u64>, BtrfsError> {
     let root_ids: Vec<u64> = root_ids
         .iter()
         .copied()
@@ -133,17 +298,27 @@ pub fn scan_extents_with_io(
             )));
         }
     }
+    Ok(root_ids)
+}
 
-    let mut stats = ExtentScanStats::default();
-    let mut refs: HashMap<u64, RefEntry> = HashMap::new();
+fn collect_refs(
+    fd: RawFd,
+    io: &dyn SearchIo,
+    root_ids: &[u64],
+    config: &TreeSearchConfig,
+    stats: &mut ExtentScanStats,
+) -> Result<RefTable, BtrfsError> {
+    let mut refs: HashMap<u64, RefSlot> = HashMap::new();
+    let mut sets = OwnerSetInterner::default();
 
     let mut root_config = *config;
     root_config.only_type = Some(EXTENT_DATA_KEY);
     let root_min = Key::new(SUBVOLUME_MIN_KEY, 0, 0);
     let root_max = Key::new(u64::MAX, 255, u64::MAX);
 
-    for &root_id in &root_ids {
+    for &root_id in root_ids {
         stats.roots_scanned += 1;
+        let singleton_id = sets.intern(CompactOwners::singleton(root_id));
         let mut search = TreeSearch::with_io(fd, io, root_id, root_min, root_max, root_config)?;
         search.for_each(|item| {
             // TreeSearch filters client-side via only_type; keep the check
@@ -169,19 +344,21 @@ pub fn scan_extents_with_io(
             }
             let owner = root_id;
             match refs.entry(extent.disk_bytenr) {
-                Entry::Vacant(slot) => {
-                    slot.insert(RefEntry {
-                        owners: vec![owner],
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(RefSlot {
                         disk_num_bytes: extent.disk_num_bytes,
+                        owner_set: singleton_id,
                     });
                 }
-                Entry::Occupied(mut slot) => {
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
                     let entry = slot.get_mut();
                     if entry.disk_num_bytes != extent.disk_num_bytes {
                         stats.ref_length_conflicts += 1;
                     }
-                    if entry.owners.last() != Some(&owner) {
-                        entry.owners.push(owner);
+                    if sets.get(entry.owner_set).last() != Some(&owner) {
+                        let mut updated = sets.get(entry.owner_set).clone();
+                        updated.insert(owner);
+                        entry.owner_set = sets.intern(updated);
                     }
                 }
             }
@@ -191,63 +368,169 @@ pub fn scan_extents_with_io(
     }
 
     stats.referenced_extents = refs.len() as u64;
+    Ok(RefTable { refs, sets })
+}
 
-    let mut extents = Vec::with_capacity(refs.len());
-    if !refs.is_empty() {
-        let mut extent_config = *config;
-        extent_config.only_type = None;
-        let extent_min = Key::new(0, 0, 0);
-        let extent_max = Key::new(u64::MAX, 255, u64::MAX);
-        let mut wanted = refs;
-        let mut search =
-            TreeSearch::with_io(fd, io, EXTENT_TREE, extent_min, extent_max, extent_config)?;
-        search.for_each(|item| {
-            match item.key.type_ {
-                EXTENT_ITEM_KEY => {
-                    stats.data_items_seen += 1;
-                    let Some(entry) = wanted.remove(&item.key.objectid) else {
-                        return Ok(());
-                    };
-                    let header = decode_extent_item_header(item.data)?;
-                    if !header.is_data() {
-                        stats.non_data_items += 1;
-                        return Ok(());
-                    }
-                    let allocated_bytes = item.key.offset;
-                    if allocated_bytes == 0 {
-                        return Err(BtrfsError::Malformed(format!(
-                            "EXTENT_ITEM for bytenr {} has zero length",
-                            item.key.objectid
-                        )));
-                    }
-                    if allocated_bytes != entry.disk_num_bytes {
-                        stats.length_mismatch_count += 1;
-                    }
-                    stats.matched_data_items += 1;
-                    extents.push(Extent {
-                        bytenr: item.key.objectid,
-                        allocated_bytes,
-                        owners: entry.owners,
-                    });
-                }
-                METADATA_ITEM_KEY => {
-                    // Skinny metadata item; metadata is not data accounting.
-                    stats.metadata_items_seen += 1;
-                }
-                _ => {}
-            }
-            Ok(())
-        })?;
-        stats.search.merge(search.stats());
-
-        let mut missing: Vec<u64> = wanted.keys().copied().collect();
-        missing.sort_unstable();
-        stats.missing_count = missing.len() as u64;
-        stats.missing_bytenrs = missing;
+fn resolve_refs<F>(
+    fd: RawFd,
+    io: &dyn SearchIo,
+    config: &TreeSearchConfig,
+    stats: &mut ExtentScanStats,
+    mut wanted: HashMap<u64, RefSlot>,
+    mut on_resolved: F,
+) -> Result<(), BtrfsError>
+where
+    F: FnMut(u64, u64, usize) -> Result<(), BtrfsError>,
+{
+    if wanted.is_empty() {
+        return Ok(());
     }
+    let mut extent_config = *config;
+    extent_config.only_type = None;
+    let extent_min = Key::new(0, 0, 0);
+    let extent_max = Key::new(u64::MAX, 255, u64::MAX);
+    let mut search =
+        TreeSearch::with_io(fd, io, EXTENT_TREE, extent_min, extent_max, extent_config)?;
+    search.for_each(|item| {
+        match item.key.type_ {
+            EXTENT_ITEM_KEY => {
+                stats.data_items_seen += 1;
+                let Some(entry) = wanted.remove(&item.key.objectid) else {
+                    return Ok(());
+                };
+                let header = decode_extent_item_header(item.data)?;
+                if !header.is_data() {
+                    stats.non_data_items += 1;
+                    return Ok(());
+                }
+                let allocated_bytes = item.key.offset;
+                if allocated_bytes == 0 {
+                    return Err(BtrfsError::Malformed(format!(
+                        "EXTENT_ITEM for bytenr {} has zero length",
+                        item.key.objectid
+                    )));
+                }
+                if allocated_bytes != entry.disk_num_bytes {
+                    stats.length_mismatch_count += 1;
+                }
+                stats.matched_data_items += 1;
+                on_resolved(item.key.objectid, allocated_bytes, entry.owner_set)?;
+            }
+            METADATA_ITEM_KEY => {
+                // Skinny metadata item; metadata is not data accounting.
+                stats.metadata_items_seen += 1;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    stats.search.merge(search.stats());
 
+    let mut missing: Vec<u64> = wanted.keys().copied().collect();
+    missing.sort_unstable();
+    stats.missing_count = missing.len() as u64;
+    stats.missing_bytenrs = missing;
+    Ok(())
+}
+
+/// Scan data extents for `root_ids` using the real ioctl backend.
+pub fn scan_extents(
+    fd: RawFd,
+    root_ids: &[u64],
+    config: &TreeSearchConfig,
+) -> Result<ExtentScan, BtrfsError> {
+    scan_extents_with_io(fd, &SYSTEM_SEARCH_IO, root_ids, config)
+}
+
+/// Scan data extents for `root_ids` using an injected search backend.
+pub fn scan_extents_with_io(
+    fd: RawFd,
+    io: &dyn SearchIo,
+    root_ids: &[u64],
+    config: &TreeSearchConfig,
+) -> Result<ExtentScan, BtrfsError> {
+    let root_ids = normalize_root_ids(root_ids)?;
+    let mut stats = ExtentScanStats::default();
+    let RefTable { refs, sets } = collect_refs(fd, io, &root_ids, config, &mut stats)?;
+    let owner_sets = sets.into_sets();
+    let mut extents = Vec::with_capacity(refs.len());
+    resolve_refs(
+        fd,
+        io,
+        config,
+        &mut stats,
+        refs,
+        |bytenr, allocated_bytes, owner_set| {
+            extents.push(Extent {
+                bytenr,
+                allocated_bytes,
+                owners: owner_sets[owner_set].as_slice().to_vec(),
+            });
+            Ok(())
+        },
+    )?;
     extents.sort_by_key(|extent| extent.bytenr);
     Ok(ExtentScan { extents, stats })
+}
+
+/// Scan data extents and accumulate groups directly using the real ioctl
+/// backend.
+pub fn scan_grouped(
+    fd: RawFd,
+    root_ids: &[u64],
+    config: &TreeSearchConfig,
+) -> Result<GroupedScan, BtrfsError> {
+    scan_grouped_with_io(fd, &SYSTEM_SEARCH_IO, root_ids, config)
+}
+
+/// Scan data extents and accumulate groups directly using an injected search
+/// backend.
+///
+/// This keeps only compact owner-set ids in the reference table and adds each
+/// resolved extent's allocated bytes straight into its group total, so it does
+/// not materialize per-extent owner vectors or a second `Extent` list.
+pub fn scan_grouped_with_io(
+    fd: RawFd,
+    io: &dyn SearchIo,
+    root_ids: &[u64],
+    config: &TreeSearchConfig,
+) -> Result<GroupedScan, BtrfsError> {
+    let root_ids = normalize_root_ids(root_ids)?;
+    let mut stats = ExtentScanStats::default();
+    let RefTable { refs, sets } = collect_refs(fd, io, &root_ids, config, &mut stats)?;
+    let owner_sets = sets.into_sets();
+    let mut group_bytes = vec![0u64; owner_sets.len()];
+    resolve_refs(
+        fd,
+        io,
+        config,
+        &mut stats,
+        refs,
+        |_bytenr, allocated_bytes, owner_set| {
+            let total = &mut group_bytes[owner_set];
+            *total = total.saturating_add(allocated_bytes);
+            Ok(())
+        },
+    )?;
+
+    let mut groups: Vec<Group> = owner_sets
+        .iter()
+        .zip(group_bytes)
+        .filter(|(_, bytes)| *bytes > 0)
+        .map(|(owners, bytes)| Group {
+            owners: owners.as_slice().to_vec(),
+            bytes,
+        })
+        .collect();
+    groups.sort_by(|left, right| left.owners.cmp(&right.owners));
+    let accounted_data_bytes = groups
+        .iter()
+        .fold(0u64, |total, group| total.saturating_add(group.bytes));
+    Ok(GroupedScan {
+        groups,
+        accounted_data_bytes,
+        stats,
+    })
 }
 
 /// Result of opening a mountpoint and scanning data extents with generation
@@ -664,6 +947,112 @@ mod tests {
             result.extents,
             vec![Extent::new(0x1000, 4096, [ROOT_A, ROOT_B])]
         );
+    }
+
+    #[test]
+    fn compact_owners_handles_inline_dedupe_ordering_and_heap_spill() {
+        let empty = CompactOwners::new();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.last(), None);
+        assert_eq!(empty.as_slice(), &[] as &[u64]);
+
+        let one = CompactOwners::from_owners([7]);
+        assert_eq!(one.as_slice(), &[7]);
+        assert!(matches!(one, CompactOwners::Inline { .. }));
+
+        // Unsorted with duplicates normalizes to sorted, deduplicated owners.
+        let inline = CompactOwners::from_owners([9, 3, 7, 3, 7, 1]);
+        assert_eq!(inline.as_slice(), &[1, 3, 7, 9]);
+        assert!(matches!(inline, CompactOwners::Inline { .. }));
+
+        // More than INLINE_OWNER_CAPACITY owners spill to the heap.
+        let spilled = CompactOwners::from_owners([6, 2, 8, 4, 2, 10, 0]);
+        assert_eq!(spilled.as_slice(), &[0, 2, 4, 6, 8, 10]);
+        assert!(matches!(spilled, CompactOwners::Heap(_)));
+
+        // Incremental inserts keep ordering, dedupe, and spill on the 5th owner.
+        let mut set = CompactOwners::new();
+        for owner in [5u64, 1, 9, 3] {
+            assert!(set.insert(owner));
+        }
+        assert!(matches!(set, CompactOwners::Inline { .. }));
+        assert_eq!(set.as_slice(), &[1, 3, 5, 9]);
+        assert!(!set.insert(5));
+        assert!(set.insert(7));
+        assert!(matches!(set, CompactOwners::Heap(_)));
+        assert_eq!(set.as_slice(), &[1, 3, 5, 7, 9]);
+        assert_eq!(set.len(), 5);
+        assert_eq!(set.last(), Some(&9));
+        assert!(!set.insert(3));
+        assert_eq!(set.as_slice(), &[1, 3, 5, 7, 9]);
+
+        let collected: CompactOwners = [4u64, 2, 4, 3].into_iter().collect();
+        assert_eq!(collected.as_slice(), &[2, 3, 4]);
+    }
+
+    #[test]
+    fn scan_grouped_matches_extent_scan_groups_and_stats() {
+        let io = fixture_io();
+        let grouped =
+            scan_grouped_with_io(-1, &io, &[ROOT_B, ROOT_A, ROOT_A], &small_config()).unwrap();
+        let extents =
+            scan_extents_with_io(-1, &io, &[ROOT_B, ROOT_A, ROOT_A], &small_config()).unwrap();
+
+        assert_eq!(grouped.stats, extents.stats);
+        assert_eq!(grouped.groups, extents.groups().unwrap());
+        assert_eq!(grouped.accounted_data_bytes, extents.accounted_data_bytes());
+        assert_eq!(grouped.accounted_data_bytes, 32_768);
+        assert_eq!(
+            grouped.groups.iter().map(|g| g.bytes).sum::<u64>(),
+            grouped.accounted_data_bytes
+        );
+    }
+
+    #[test]
+    fn scan_grouped_handles_many_owners_and_duplicate_roots() {
+        let mut io = FakeSearchIo::new();
+        let mut extent_items = Vec::new();
+        let roots = [256u64, 259, 260, 261, 262, 263, 264];
+        let bytenr = 0x10000u64;
+        for &root in &roots {
+            io.add_items(
+                root,
+                vec![extent_data_item(
+                    257,
+                    0,
+                    file_extent_payload(FILE_EXTENT_REG, 0, bytenr, 4096, 0, 4096, 4096),
+                )],
+            );
+        }
+        extent_items.push(extent_tree_item(
+            bytenr,
+            EXTENT_ITEM_KEY,
+            4096,
+            EXTENT_FLAG_DATA,
+        ));
+        io.add_items(EXTENT_TREE, extent_items);
+
+        // Unordered roots with duplicates still yield one sorted owner group.
+        let unordered = [264u64, 256, 263, 259, 262, 260, 261, 259, 264];
+        let grouped = scan_grouped_with_io(-1, &io, &unordered, &small_config()).unwrap();
+        assert_eq!(grouped.stats.roots_scanned, 7);
+        assert_eq!(
+            grouped.groups,
+            vec![Group {
+                owners: roots.to_vec(),
+                bytes: 4096,
+            }]
+        );
+        assert_eq!(grouped.accounted_data_bytes, 4096);
+    }
+
+    #[test]
+    fn scan_grouped_propagates_malformed_data_errors() {
+        let mut io = FakeSearchIo::new();
+        io.add_items(ROOT_A, vec![extent_data_item(257, 0, vec![0u8; 10])]);
+        let error = scan_grouped_with_io(-1, &io, &[ROOT_A], &small_config()).unwrap_err();
+        assert!(matches!(error, BtrfsError::Malformed(_)));
     }
 
     #[test]
