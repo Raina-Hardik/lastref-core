@@ -1,12 +1,15 @@
 //! Snapshot manager discovery.
 //!
-//! v0.1 discovers Snapper configurations and snapshots directly from
-//! `/etc/snapper/configs` and Snapper's `info.xml` metadata, without relying on
-//! the `snapper` CLI or daemon. Paths are resolved to Btrfs subvolume roots
-//! through the [`SubvolumeResolver`] trait, so this module stays independent of
-//! the Btrfs ioctl layer and is unit-testable without root privileges.
+//! Discovers Snapper configurations and snapshots directly from
+//! `/etc/snapper/configs` and Snapper's `info.xml` metadata, and Timeshift
+//! configurations/snapshots directly from `/etc/timeshift/timeshift.json` and
+//! Timeshift's `info.json` metadata. Neither manager CLI nor daemon is invoked.
+//! Paths are resolved to Btrfs subvolume roots through the shared
+//! [`SubvolumeResolver`] trait, so this module stays independent of the Btrfs
+//! ioctl layer and is unit-testable without root privileges.
 
 mod snapper;
+mod timeshift;
 
 use std::fmt;
 use std::io;
@@ -17,6 +20,12 @@ use crate::model::{LiveRoot, Snapshot};
 pub use snapper::{
     DEFAULT_SNAPPER_CONFIG_DIR, ParsedConfig, SnapperInfo, SnapperSnapshotType, discover_snapper,
     parse_config_text, parse_snapper_date, parse_snapper_info_xml,
+};
+pub use timeshift::{
+    DEFAULT_TIMESHIFT_CONFIG_PATH, LEGACY_TIMESHIFT_CONFIG_PATH, TimeshiftConfig,
+    TimeshiftDiscovery, TimeshiftMetadata, TimeshiftSchedule, discover_timeshift,
+    discover_timeshift_with_mountinfo, parse_timeshift_config, parse_timeshift_dir_timestamp,
+    parse_timeshift_metadata, parse_timeshift_timestamp,
 };
 
 /// A resolved Btrfs subvolume for a filesystem path.
@@ -40,12 +49,16 @@ pub struct ResolvedSubvolume {
 /// and reserve `Err` for unexpected resolution failures.
 pub trait SubvolumeResolver {
     /// Resolve `path` to the subvolume that contains it.
-    fn resolve_path(&self, path: &Path) -> Result<Option<ResolvedSubvolume>, SnapperError>;
+    fn resolve_path(&self, path: &Path) -> Result<Option<ResolvedSubvolume>, SnapshotError>;
 }
 
-/// Errors produced by Snapshot discovery and its parser helpers.
+/// Errors produced by snapshot discovery and its parser helpers.
+///
+/// This type was originally `SnapperError`; [`SnapperError`] remains as an
+/// alias so existing Snapper callers and exports stay source-compatible while
+/// Timeshift shares the same resolver/error boundary.
 #[derive(Debug)]
-pub enum SnapperError {
+pub enum SnapshotError {
     /// A Snapper config, metadata file, or directory could not be read.
     Io {
         /// Path that failed.
@@ -77,9 +90,29 @@ pub enum SnapperError {
         /// Description of the invalid metadata.
         message: String,
     },
+    /// A Timeshift `timeshift.json` document is invalid JSON or has invalid fields.
+    InvalidTimeshiftConfig {
+        /// Description of the invalid configuration.
+        message: String,
+    },
+    /// A Timeshift `info.json` document is invalid JSON or has invalid fields.
+    InvalidTimeshiftMetadata {
+        /// Description of the invalid metadata.
+        message: String,
+    },
+    /// A Timeshift snapshot directory name is not a valid local timestamp.
+    InvalidTimeshiftTimestamp {
+        /// Original directory name or timestamp value.
+        value: String,
+        /// Why the value was rejected.
+        message: String,
+    },
 }
 
-impl SnapperError {
+/// Backwards-compatible alias for [`SnapshotError`].
+pub type SnapperError = SnapshotError;
+
+impl SnapshotError {
     /// Construct an I/O error tied to a path.
     pub fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         Self::Io {
@@ -117,9 +150,34 @@ impl SnapperError {
             message: message.into(),
         }
     }
+
+    /// Construct an invalid Timeshift config error.
+    pub fn invalid_timeshift_config(message: impl Into<String>) -> Self {
+        Self::InvalidTimeshiftConfig {
+            message: message.into(),
+        }
+    }
+
+    /// Construct an invalid Timeshift metadata error.
+    pub fn invalid_timeshift_metadata(message: impl Into<String>) -> Self {
+        Self::InvalidTimeshiftMetadata {
+            message: message.into(),
+        }
+    }
+
+    /// Construct an invalid Timeshift timestamp error.
+    pub fn invalid_timeshift_timestamp(
+        value: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::InvalidTimeshiftTimestamp {
+            value: value.into(),
+            message: message.into(),
+        }
+    }
 }
 
-impl fmt::Display for SnapperError {
+impl fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => {
@@ -137,11 +195,20 @@ impl fmt::Display for SnapperError {
             Self::InvalidSnapshotInfo { message } => {
                 write!(f, "invalid Snapper snapshot metadata: {message}")
             }
+            Self::InvalidTimeshiftConfig { message } => {
+                write!(f, "invalid Timeshift config: {message}")
+            }
+            Self::InvalidTimeshiftMetadata { message } => {
+                write!(f, "invalid Timeshift snapshot metadata: {message}")
+            }
+            Self::InvalidTimeshiftTimestamp { value, message } => {
+                write!(f, "invalid Timeshift timestamp {value:?}: {message}")
+            }
         }
     }
 }
 
-impl std::error::Error for SnapperError {
+impl std::error::Error for SnapshotError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
