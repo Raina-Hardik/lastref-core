@@ -108,6 +108,34 @@ fn should_discover_timeshift(config_path: &Path) -> bool {
         && Path::new(LEGACY_TIMESHIFT_CONFIG_PATH).exists()
 }
 
+fn format_unscanned_warning(unscanned: &[(u64, Option<String>)]) -> Option<String> {
+    if unscanned.is_empty() {
+        return None;
+    }
+    let sample_limit = 8usize;
+    let mut sample = unscanned
+        .iter()
+        .take(sample_limit)
+        .map(|(root_id, name)| match name {
+            Some(name) if !name.is_empty() => format!("{root_id} ({name})"),
+            _ => root_id.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if unscanned.len() > sample_limit {
+        sample.push_str(", ...");
+    }
+    let noun = if unscanned.len() == 1 {
+        "subvolume"
+    } else {
+        "subvolumes"
+    };
+    Some(format!(
+        "{} unscanned Btrfs {noun} outside Snapper/Timeshift scope (root id(s): {sample}); data shared with them is not attributed and may make freed-space predictions over-promise",
+        unscanned.len()
+    ))
+}
+
 struct MergedDiscoveries {
     live_roots: Vec<LiveRoot>,
     snapshots: Vec<Snapshot>,
@@ -277,6 +305,23 @@ fn scan_once(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+
+    let placement_parents: BTreeSet<u64> = snapshots
+        .iter()
+        .filter_map(|snapshot| snapshot.parent_root_id)
+        .collect();
+    let scanned_owner_ids: BTreeSet<u64> = owner_ids.iter().copied().collect();
+    let mut unscanned: Vec<(u64, Option<String>)> = root_tree
+        .iter()
+        .filter(|root| {
+            !scanned_owner_ids.contains(&root.root_id) && !placement_parents.contains(&root.root_id)
+        })
+        .map(|root| (root.root_id, root.name().map(str::to_owned)))
+        .collect();
+    unscanned.sort_by_key(|(root_id, _)| *root_id);
+    if let Some(warning) = format_unscanned_warning(&unscanned) {
+        warnings.push(warning);
+    }
 
     let mount_scan = fs.scan_grouped(&owner_ids, &TreeSearchConfig::default())?;
     let usage = fs.space_usage()?;
@@ -646,6 +691,27 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("duplicate snapshot id 'snapper:root:1'"))
         );
+    }
+
+    #[test]
+    fn unscanned_subvolume_warning_formats_empty_single_and_truncated_samples() {
+        assert!(format_unscanned_warning(&[]).is_none());
+
+        let one = format_unscanned_warning(&[(258, Some("nested".to_string()))]).unwrap();
+        assert!(one.contains("1 unscanned Btrfs subvolume"));
+        assert!(one.contains("258 (nested)"));
+        assert!(one.contains("over-promise"));
+
+        let many: Vec<(u64, Option<String>)> = std::iter::once((999, None))
+            .chain(
+                (0..10).map(|index| (300 + index, (index % 2 == 0).then(|| format!("sub{index}")))),
+            )
+            .collect();
+        let text = format_unscanned_warning(&many).unwrap();
+        assert!(text.contains("11 unscanned Btrfs subvolumes"));
+        assert!(text.contains("300 (sub0)"));
+        assert!(text.contains("999"));
+        assert!(text.contains(", ..."));
     }
 
     #[test]

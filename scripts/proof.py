@@ -1583,7 +1583,20 @@ def run_scan(
     stderr = result.stderr.strip()
     if stderr:
         log(f"scanner stderr: {stderr}")
-        raise ProofError(f"unexpected scanner warning(s) on clean fixture:\n{stderr}")
+        unexpected = [
+            line
+            for line in stderr.splitlines()
+            if not (
+                line.startswith("warning: ")
+                and "unscanned Btrfs subvolume" in line
+                and "outside Snapper/Timeshift scope" in line
+            )
+        ]
+        if unexpected:
+            raise ProofError(
+                "unexpected scanner warning(s) on clean fixture:\n"
+                + "\n".join(unexpected)
+            )
     return stderr
 
 
