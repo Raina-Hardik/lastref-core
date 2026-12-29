@@ -8,6 +8,7 @@ pub mod btrfs;
 pub mod cli;
 pub mod index;
 pub mod model;
+pub mod scan;
 pub mod snapshot;
 pub mod xdg;
 

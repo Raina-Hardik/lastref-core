@@ -87,7 +87,8 @@ fn scan_errors_go_to_stderr_not_stdout() {
     assert!(
         error.contains("root privileges")
             || error.contains("not a Btrfs filesystem")
-            || error.contains("scan is not implemented yet"),
+            || error.contains("scan failed")
+            || error.contains("permission denied"),
         "unexpected error: {error}"
     );
 }
