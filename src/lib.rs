@@ -2,9 +2,11 @@
 //!
 //! The crate provides:
 //!
-//! - [`model`]: owners, groups, and freed-space selection math
+//! - [`model`]: owners, groups, metadata groups, file detail, and freed-space
+//!   selection math
 //! - [`optimize`]: fewest-snapshots freed-space selection optimizer
-//! - [`index`]: versioned JSONL v1 index read/write and validation
+//! - [`index`]: versioned JSONL v2 index read/write and validation (reads v1
+//!   for backward compatibility)
 //! - [`btrfs`]: read-only Btrfs ioctls, tree search, root metadata, extent scan
 //! - [`snapshot`]: layout-independent Snapper and Timeshift config/metadata
 //!   discovery
@@ -27,7 +29,8 @@ pub use index::{
     write_index_file_atomic, write_index_pretty,
 };
 pub use model::{
-    Extent, Filesystem, Group, GroupingError, Index, LiveRoot, Snapshot, Totals, group_extents,
+    Extent, FileDetail, Filesystem, Group, GroupingError, Index, LiveRoot, Snapshot, Totals,
+    group_extents,
 };
 pub use optimize::{
     DEFAULT_MAX_SEARCH_NODES, OptimizeError, OptimizeOptions, SelectionSuggestion,

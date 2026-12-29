@@ -214,7 +214,7 @@ fn merge_discoveries(
 /// Maximum number of full scan attempts before returning a stale index.
 pub const MAX_SCAN_ATTEMPTS: usize = 3;
 
-/// Scan `mountpoint` and build a JSONL v1 index for Snapper/Timeshift-visible
+/// Scan `mountpoint` and build a JSONL v2 index for Snapper/Timeshift-visible
 /// roots.
 ///
 /// Scope is each configured manager's live source root(s) plus their snapshots.
@@ -407,8 +407,12 @@ fn scan_once(
             data_used_bytes: usage.data_used_bytes,
             metadata_used_bytes: usage.metadata_used_bytes,
             system_used_bytes: usage.system_used_bytes,
+            accounted_metadata_bytes: 0,
+            unexplained_metadata_bytes: usage.metadata_used_bytes,
         },
         groups: mount_scan.groups,
+        metadata_groups: Vec::new(),
+        files: Vec::new(),
     };
 
     Ok(ScanResult { index, warnings })
@@ -464,6 +468,8 @@ mod tests {
                 live_roots: Vec::new(),
                 totals: Totals::default(),
                 groups: Vec::new(),
+                metadata_groups: Vec::new(),
+                files: Vec::new(),
             },
             warnings: warnings
                 .iter()

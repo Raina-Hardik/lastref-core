@@ -547,8 +547,12 @@ mod tests {
                 data_used_bytes: accounted,
                 metadata_used_bytes: 0,
                 system_used_bytes: 0,
+                accounted_metadata_bytes: 0,
+                unexplained_metadata_bytes: 0,
             },
             groups,
+            metadata_groups: Vec::new(),
+            files: Vec::new(),
         }
     }
 

@@ -87,17 +87,45 @@ pub struct Totals {
     pub metadata_used_bytes: u64,
     /// System bytes reported used by the filesystem.
     pub system_used_bytes: u64,
+    /// Sum of allocated metadata bytes in all metadata groups.
+    pub accounted_metadata_bytes: u64,
+    /// Metadata bytes reported by the filesystem that the scan cannot explain.
+    pub unexplained_metadata_bytes: u64,
 }
 
-/// A set of data extents sharing exactly the same owner root ids.
+/// A set of extents sharing exactly the same owner root ids.
 ///
 /// `owners` is always non-empty, sorted, and deduplicated in a valid index.
+/// The same representation is used for data extent groups and metadata extent
+/// groups.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     /// Sorted, deduplicated owner root ids.
     pub owners: Vec<u64>,
     /// Total allocated bytes of all extents in this group.
     pub bytes: u64,
+}
+
+/// Per-file data attribution for one scanned root.
+///
+/// `path` is absolute within the subvolume and always starts with `/`.
+/// `bytes` is the deduplicated allocated data bytes referenced by the file.
+/// `exclusive_bytes` is the portion of `bytes` coming from extents owned only
+/// by that root id, and `shared_bytes` is the remainder, so a valid record
+/// satisfies `bytes == exclusive_bytes + shared_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileDetail {
+    /// Btrfs subvolume root id the file belongs to.
+    pub root_id: u64,
+    /// Absolute file path within the subvolume, starting with `/`.
+    pub path: String,
+    /// Deduplicated allocated data bytes referenced by this file.
+    pub bytes: u64,
+    /// Bytes from extents owned only by this root id.
+    pub exclusive_bytes: u64,
+    /// Bytes from extents shared with other roots.
+    pub shared_bytes: u64,
 }
 
 /// One data extent with the owners referencing it.
@@ -222,8 +250,12 @@ pub struct Index {
     pub live_roots: Vec<LiveRoot>,
     /// Summary byte counters.
     pub totals: Totals,
-    /// Extent groups with identical owner sets.
+    /// Data extent groups with identical owner sets.
     pub groups: Vec<Group>,
+    /// Metadata extent groups with identical owner sets.
+    pub metadata_groups: Vec<Group>,
+    /// Optional per-file detail records; may be empty.
+    pub files: Vec<FileDetail>,
 }
 
 impl Index {
@@ -263,14 +295,44 @@ impl Index {
             .filter(|id| snapshot_roots.contains(id))
             .collect();
 
-        self.groups
-            .iter()
-            .filter(|group| {
-                !group.owners.is_empty()
-                    && group.owners.iter().all(|owner| selected.contains(owner))
-            })
-            .fold(0u64, |total, group| total.saturating_add(group.bytes))
+        freed_bytes_from_groups(&self.groups, &selected)
     }
+
+    /// Compute the metadata bytes freed by deleting the selected snapshot root
+    /// ids.
+    ///
+    /// Mirrors [`Index::freed_bytes`] over [`Index::metadata_groups`]: a group
+    /// is freed only when it has a non-empty owner set and every owner is a
+    /// snapshot present in `selection`. Live roots are never selectable:
+    /// passing a live root id (or any unknown id) has no effect. The result is
+    /// saturating and is `0` for an empty selection.
+    pub fn freed_metadata_bytes<I>(&self, selection: I) -> u64
+    where
+        I: IntoIterator,
+        I::Item: Borrow<u64>,
+    {
+        let snapshot_roots = self.snapshot_root_ids();
+        let selected: BTreeSet<u64> = selection
+            .into_iter()
+            .map(|id| *id.borrow())
+            .filter(|id| snapshot_roots.contains(id))
+            .collect();
+        freed_bytes_from_groups(&self.metadata_groups, &selected)
+    }
+
+    /// True when the index carries per-file detail records.
+    pub fn has_detail(&self) -> bool {
+        !self.files.is_empty()
+    }
+}
+
+fn freed_bytes_from_groups(groups: &[Group], selected: &BTreeSet<u64>) -> u64 {
+    groups
+        .iter()
+        .filter(|group| {
+            !group.owners.is_empty() && group.owners.iter().all(|owner| selected.contains(owner))
+        })
+        .fold(0u64, |total, group| total.saturating_add(group.bytes))
 }
 
 #[cfg(test)]
@@ -315,8 +377,12 @@ mod tests {
                 data_used_bytes: accounted,
                 metadata_used_bytes: 0,
                 system_used_bytes: 0,
+                accounted_metadata_bytes: 0,
+                unexplained_metadata_bytes: 0,
             },
             groups,
+            metadata_groups: Vec::new(),
+            files: Vec::new(),
         }
     }
 
@@ -380,6 +446,56 @@ mod tests {
         let index = sample_index();
         assert_eq!(index.freed_bytes([999]), 0);
         assert_eq!(index.freed_bytes([999, 101]), 3000);
+    }
+
+    #[test]
+    fn metadata_groups_use_the_same_selection_rules() {
+        let mut index = sample_index();
+        index.metadata_groups = vec![
+            Group {
+                owners: vec![100],
+                bytes: 10,
+            },
+            Group {
+                owners: vec![100, 101],
+                bytes: 20,
+            },
+            Group {
+                owners: vec![101],
+                bytes: 30,
+            },
+            Group {
+                owners: vec![102],
+                bytes: 40,
+            },
+            Group {
+                owners: vec![101, 102],
+                bytes: 50,
+            },
+        ];
+        assert_eq!(index.freed_metadata_bytes([] as [u64; 0]), 0);
+        assert_eq!(index.freed_metadata_bytes([101]), 30);
+        assert_eq!(index.freed_metadata_bytes([102]), 40);
+        assert_eq!(index.freed_metadata_bytes([101, 102]), 120);
+        assert_eq!(index.freed_metadata_bytes([100]), 0);
+        assert_eq!(index.freed_metadata_bytes([100, 101]), 30);
+        assert_eq!(index.freed_metadata_bytes([999, 101]), 30);
+        // Data selection math is independent from metadata groups.
+        assert_eq!(index.freed_bytes([101]), 3000);
+    }
+
+    #[test]
+    fn has_detail_reports_whether_file_records_are_present() {
+        let mut index = sample_index();
+        assert!(!index.has_detail());
+        index.files.push(FileDetail {
+            root_id: 101,
+            path: "/file.bin".to_string(),
+            bytes: 4096,
+            exclusive_bytes: 2048,
+            shared_bytes: 2048,
+        });
+        assert!(index.has_detail());
     }
 
     #[test]
@@ -577,8 +693,12 @@ mod tests {
                 data_used_bytes: accounted,
                 metadata_used_bytes: 0,
                 system_used_bytes: 0,
+                accounted_metadata_bytes: 0,
+                unexplained_metadata_bytes: 0,
             },
             groups,
+            metadata_groups: Vec::new(),
+            files: Vec::new(),
         };
         assert!(index.owner_root_ids().contains(&100));
         assert!(index.owner_root_ids().contains(&106));
