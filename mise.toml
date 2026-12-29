@@ -17,6 +17,10 @@ run = "cargo test --workspace --all-targets"
 description = "Run everything CI runs"
 depends = ["fmt", "lint", "test"]
 
+[tasks.proof]
+description = "Run throwaway-Btrfs proof harness (VM via libvirt, or local as root)"
+run = "bash scripts/proof-vm.sh"
+
 [tasks.tag]
 description = "Tag and push a release after checks pass (usage: mise run tag v0.0.0)"
 usage = 'arg "<version>" help="Release tag, e.g. v0.1.0"'
