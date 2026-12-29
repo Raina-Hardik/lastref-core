@@ -18,13 +18,22 @@ pub struct Snapshot {
     pub id: String,
     /// Btrfs subvolume root id.
     pub root_id: u64,
-    /// Parent root id, when known.
+    /// Placement parent root id (for example the `.snapshots` container), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_root_id: Option<u64>,
-    /// Subvolume path relative to the filesystem root or mountpoint.
+    /// Live source root id this snapshot was taken from, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_root_id: Option<u64>,
+    /// Parent subvolume UUID reported by Btrfs, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_uuid: Option<String>,
+    /// Absolute subvolume path as discovered on the scanned filesystem.
     pub path: String,
     /// Snapshot manager name, e.g. `snapper`.
     pub manager: String,
+    /// Manager config name when the manager supports multiple configs, e.g. `root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
     /// Human-readable name shown in the UI.
     pub display_name: String,
     /// Snapshot creation timestamp, when known.
@@ -56,16 +65,28 @@ pub struct Filesystem {
     pub uuid: String,
     /// Mountpoint that was scanned.
     pub mountpoint: String,
+    /// Filesystem generation observed when the scan started.
+    pub generation_start: u64,
+    /// Filesystem generation observed when the scan finished.
+    pub generation_end: u64,
+    /// True when the filesystem changed during the scan or the totals are inconsistent.
+    pub stale: bool,
 }
 
 /// Summary byte counters stored in the index header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Totals {
-    /// Sum of the allocated bytes in all groups.
+    /// Sum of allocated data bytes in all groups.
     pub accounted_data_bytes: u64,
-    /// Bytes reported by the filesystem that the scan cannot explain.
-    pub unexplained_bytes: u64,
+    /// Data bytes reported by the filesystem that the scan cannot explain.
+    pub unexplained_data_bytes: u64,
+    /// Total data bytes reported used by the filesystem.
+    pub data_used_bytes: u64,
+    /// Metadata bytes reported used by the filesystem.
+    pub metadata_used_bytes: u64,
+    /// System bytes reported used by the filesystem.
+    pub system_used_bytes: u64,
 }
 
 /// A set of data extents sharing exactly the same owner root ids.
@@ -261,8 +282,11 @@ mod tests {
             id: id.to_string(),
             root_id,
             parent_root_id: None,
-            path: format!(".snapshots/{root_id}/snapshot"),
+            source_root_id: None,
+            parent_uuid: None,
+            path: format!("/.snapshots/{root_id}/snapshot"),
             manager: "snapper".to_string(),
+            config: Some("root".to_string()),
             display_name: root_id.to_string(),
             timestamp: None,
             description: None,
@@ -276,6 +300,9 @@ mod tests {
             filesystem: Filesystem {
                 uuid: "11111111-2222-3333-4444-555555555555".to_string(),
                 mountpoint: "/".to_string(),
+                generation_start: 42,
+                generation_end: 42,
+                stale: false,
             },
             snapshots: vec![snapshot("snapper:1", 101), snapshot("snapper:2", 102)],
             live_roots: vec![LiveRoot {
@@ -284,7 +311,10 @@ mod tests {
             }],
             totals: Totals {
                 accounted_data_bytes: accounted,
-                unexplained_bytes: 0,
+                unexplained_data_bytes: 0,
+                data_used_bytes: accounted,
+                metadata_used_bytes: 0,
+                system_used_bytes: 0,
             },
             groups,
         }
@@ -523,6 +553,9 @@ mod tests {
             filesystem: Filesystem {
                 uuid: "11111111-2222-3333-4444-555555555555".to_string(),
                 mountpoint: "/".to_string(),
+                generation_start: 42,
+                generation_end: 42,
+                stale: false,
             },
             snapshots: snapshot_ids
                 .iter()
@@ -540,7 +573,10 @@ mod tests {
             ],
             totals: Totals {
                 accounted_data_bytes: accounted,
-                unexplained_bytes: 0,
+                unexplained_data_bytes: 0,
+                data_used_bytes: accounted,
+                metadata_used_bytes: 0,
+                system_used_bytes: 0,
             },
             groups,
         };

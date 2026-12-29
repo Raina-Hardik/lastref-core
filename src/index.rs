@@ -358,6 +358,24 @@ fn validate_metadata(index: &Index) -> Result<(), String> {
                 "snapshot {position}: `display_name` must not be empty"
             ));
         }
+        if snapshot
+            .config
+            .as_deref()
+            .is_some_and(|config| config.trim().is_empty())
+        {
+            return Err(format!(
+                "snapshot {position}: `config` must not be empty when present"
+            ));
+        }
+        if snapshot
+            .parent_uuid
+            .as_deref()
+            .is_some_and(|uuid| uuid.trim().is_empty())
+        {
+            return Err(format!(
+                "snapshot {position}: `parent_uuid` must not be empty when present"
+            ));
+        }
     }
 
     let mut live_roots = BTreeSet::new();
@@ -433,6 +451,19 @@ fn validate_groups_and_totals(index: &Index) -> Result<(), String> {
             "`totals.accounted_data_bytes` is {}, but groups sum to {accounted}",
             index.totals.accounted_data_bytes
         ));
+    }
+    if !index.filesystem.stale {
+        let expected_used = index
+            .totals
+            .accounted_data_bytes
+            .checked_add(index.totals.unexplained_data_bytes)
+            .ok_or_else(|| "`totals` byte sum overflows u64".to_string())?;
+        if expected_used != index.totals.data_used_bytes {
+            return Err(format!(
+                "`totals.data_used_bytes` is {}, but accounted + unexplained is {expected_used}",
+                index.totals.data_used_bytes
+            ));
+        }
     }
 
     Ok(())
@@ -637,13 +668,23 @@ mod tests {
             Filesystem {
                 uuid: "11111111-2222-3333-4444-555555555555".to_string(),
                 mountpoint: "/".to_string(),
+                generation_start: 42,
+                generation_end: 42,
+                stale: false,
             }
         );
         assert_eq!(index.snapshots.len(), 2);
-        assert_eq!(index.snapshots[0].id, "snapper:1");
+        assert_eq!(index.snapshots[0].id, "snapper:root:1");
         assert_eq!(index.snapshots[0].root_id, 257);
-        assert_eq!(index.snapshots[0].path, ".snapshots/1/snapshot");
+        assert_eq!(index.snapshots[0].parent_root_id, Some(259));
+        assert_eq!(index.snapshots[0].source_root_id, Some(256));
+        assert_eq!(
+            index.snapshots[0].parent_uuid.as_deref(),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+        assert_eq!(index.snapshots[0].path, "/.snapshots/1/snapshot");
         assert_eq!(index.snapshots[0].manager, "snapper");
+        assert_eq!(index.snapshots[0].config.as_deref(), Some("root"));
         assert_eq!(index.snapshots[0].display_name, "1");
         assert_eq!(
             index.snapshots[0].timestamp.as_deref(),
@@ -661,7 +702,10 @@ mod tests {
             index.totals,
             Totals {
                 accounted_data_bytes: 12288,
-                unexplained_bytes: 4096,
+                unexplained_data_bytes: 4096,
+                data_used_bytes: 16384,
+                metadata_used_bytes: 2048,
+                system_used_bytes: 64,
             }
         );
         assert_eq!(
@@ -728,18 +772,25 @@ mod tests {
     #[test]
     fn round_trip_preserves_optional_fields_and_omits_missing_ones() {
         let mut index = fixture_index();
-        index.snapshots[0].parent_root_id = Some(256);
+        index.snapshots[0].parent_root_id = Some(260);
         index.snapshots[0].description = Some("before upgrade".to_string());
         index.snapshots[1].timestamp = None;
-        index.totals.unexplained_bytes = 99;
+        index.snapshots[1].parent_root_id = None;
+        index.snapshots[1].source_root_id = None;
+        index.snapshots[1].config = None;
+        index.totals.unexplained_data_bytes = 99;
+        index.totals.data_used_bytes = index.totals.accounted_data_bytes + 99;
 
         let compact = to_jsonl_compact(&index).unwrap();
         assert!(!compact.lines().nth(1).unwrap().is_empty());
         let header: Value = serde_json::from_str(compact.lines().next().unwrap()).unwrap();
         assert!(header["snapshots"][1].get("timestamp").is_none());
         assert!(header["snapshots"][1].get("parent_root_id").is_none());
+        assert!(header["snapshots"][1].get("config").is_none());
+        assert!(header["snapshots"][1].get("source_root_id").is_none());
+        assert!(header["snapshots"][1].get("parent_uuid").is_none());
         assert!(header["snapshots"][1].get("description").is_none());
-        assert_eq!(header["snapshots"][0]["parent_root_id"], 256);
+        assert_eq!(header["snapshots"][0]["parent_root_id"], 260);
 
         let parsed = read_index_str(&compact).unwrap();
         assert_eq!(parsed, index);
@@ -878,7 +929,7 @@ mod tests {
         assert_malformed(&duplicate_root, 1, "duplicate snapshot root id 257");
 
         let duplicate_id = mutated_fixture(|header| {
-            header["snapshots"][1]["id"] = Value::from("snapper:1");
+            header["snapshots"][1]["id"] = Value::from("snapper:root:1");
         });
         assert_malformed(&duplicate_id, 1, "duplicate snapshot id");
 
@@ -901,6 +952,23 @@ mod tests {
             header["totals"]["accounted_data_bytes"] = Value::from(1);
         });
         assert_malformed(&mismatched_totals, 1, "accounted_data_bytes");
+
+        let mismatched_data_used = mutated_fixture(|header| {
+            header["totals"]["data_used_bytes"] = Value::from(999_999);
+        });
+        assert_malformed(&mismatched_data_used, 1, "data_used_bytes");
+
+        let stale_inconsistent = mutated_fixture(|header| {
+            header["filesystem"]["stale"] = Value::Bool(true);
+            header["totals"]["data_used_bytes"] = Value::from(1);
+        });
+        let parsed = read_index_str(&stale_inconsistent).unwrap();
+        assert!(parsed.filesystem.stale);
+
+        let empty_config = mutated_fixture(|header| {
+            header["snapshots"][0]["config"] = Value::String(String::new());
+        });
+        assert_malformed(&empty_config, 1, "config");
     }
 
     fn fixture_with_group(group: &str) -> String {
@@ -989,7 +1057,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), FIXTURE);
 
         let mut updated = index.clone();
-        updated.totals.unexplained_bytes = 12345;
+        updated.totals.unexplained_data_bytes = 12345;
+        updated.totals.data_used_bytes = updated.totals.accounted_data_bytes + 12345;
         write_index_file_atomic(&path, &updated).unwrap();
         assert_eq!(read_index_file(&path).unwrap(), updated);
 
