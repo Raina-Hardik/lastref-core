@@ -55,6 +55,7 @@ fn scan_help_documents_all_options() {
         "--output",
         "--snapper-config-dir",
         "--timeshift-config",
+        "--detail",
         "--dry-run",
     ] {
         assert!(text.contains(expected), "missing {expected} in:\n{text}");
