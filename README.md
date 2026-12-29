@@ -11,11 +11,13 @@ compute the freed space for any selection without rescanning.
 
 ## Status
 
-v0.3.0 — read-only Snapper + Timeshift Btrfs snapshot scanner with bounded
-stale-scan retries and a compact grouped extent scanner (~7× lower peak
-memory than v0.1 on a real root filesystem). The proof harness on throwaway
-Btrfs images matches predicted freed data bytes against actual `Data used`
-deltas exactly (0 bytes difference across all 9 Snapper + Timeshift cases).
+v0.4.0 — read-only Snapper + Timeshift Btrfs snapshot scanner with bounded
+stale-scan retries, a compact grouped extent scanner (~7× lower peak memory
+than v0.1 on a real root filesystem), explicit unscanned-subvolume accuracy
+warnings, and a pure fewest-snapshots freed-space optimizer. The proof
+harness on throwaway Btrfs images matches predicted freed data bytes against
+actual `Data used` deltas exactly (0 bytes difference across all 9 Snapper +
+Timeshift cases).
 
 ## Scope
 
@@ -128,6 +130,25 @@ inconsistent. By default the scanner retries up to 3 total attempts to obtain
 a clean point-in-time index; rerun on a quieter filesystem if it still reports
 stale. Unknown newer format versions are rejected clearly.
 
+### Library API (for UI/TUI)
+
+`lastref-core` is also a library:
+
+- `read_index_file(path)` / `read_index(reader)` — parse and validate JSONL v1.
+- `Index::freed_bytes(selection)` — freed bytes for any snapshot root-id
+  selection; live roots are never selectable.
+- `fewest_snapshots_to_free(&index, target_bytes)` — deterministic suggestion
+  of the fewest snapshots freeing at least the target. Exact branch-and-bound
+  by default (`exact: true`); if the node budget (`OptimizeOptions`) is
+  exhausted it falls back to a deterministic greedy result with
+  `exact: false`; unreachable targets return `OptimizeError::Unreachable` with
+  the maximum freeable bytes.
+- `scan_mountpoint(...)` — end-to-end read-only scan (root only).
+
+Timeshift snapshots with multiple roots (`@` + `@home`) share `manager`,
+`config`, `display_name`, and `timestamp`; group them together for selection
+and command display.
+
 ### XDG paths
 
 v0.3 `scan` has no default output path: no file is written unless `--output`
@@ -150,11 +171,13 @@ config/state/cache paths follow the XDG Base Directory specification under
   accepted whether read-only or writable. Timeshift `info.json` `created`
   (Unix UTC) is authoritative; directory-name wall-clock fallback is warned
   and interpreted as UTC.
-- **Out-of-scope sharing caveat:** if a scanned Snapper root shares an extent
-  with a subvolume outside the Snapper scope (for example an unrelated
-  subvolume with a reflink), lastref does not see that owner and can
-  over-promise the space freed by deleting snapshots. Keep an eye on
-  unexplained buckets and unscanned subvolumes in real-world use.
+- **Out-of-scope sharing caveat:** if a scanned Snapper/Timeshift root shares
+  an extent with a subvolume outside the manager scope (for example an
+  unrelated subvolume with a reflink), lastref does not see that owner and can
+  over-promise the space freed by deleting snapshots. Scans now emit a warning
+  when unscanned user subvolumes exist (excluding placement parents such as
+  `.snapshots`), and `unexplained_data_bytes` shows data the scan cannot
+  explain. Keep an eye on unscanned subvolumes in real-world use.
 - Metadata extents, inline data, and filesystem metadata are not attributed
   to snapshots; `metadata_used_bytes` / `system_used_bytes` are reported
   separately and `unexplained_data_bytes` is the remainder of

@@ -6,7 +6,8 @@
 //! - [`optimize`]: fewest-snapshots freed-space selection optimizer
 //! - [`index`]: versioned JSONL v1 index read/write and validation
 //! - [`btrfs`]: read-only Btrfs ioctls, tree search, root metadata, extent scan
-//! - [`snapshot`]: layout-independent Snapper config/`info.xml` discovery
+//! - [`snapshot`]: layout-independent Snapper and Timeshift config/metadata
+//!   discovery
 //! - [`scan`]: end-to-end scan orchestration into an [`model::Index`]
 //! - [`cli`]: `lastref` command-line parsing, output policy, and `--dry-run`
 //! - [`xdg`]: XDG Base Directory path resolution helpers
