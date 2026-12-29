@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::btrfs::{Btrfs, BtrfsError, TreeSearchConfig};
-use crate::model::{Filesystem, Group, GroupingError, Index, LiveRoot, Snapshot, Totals};
+use crate::model::{Filesystem, GroupingError, Index, LiveRoot, Snapshot, Totals};
 use crate::snapshot::{ResolvedSubvolume, SnapperError, SubvolumeResolver, discover_snapper};
 
 /// Result of one scan: a ready-to-write index plus non-fatal warnings.
@@ -16,7 +16,8 @@ use crate::snapshot::{ResolvedSubvolume, SnapperError, SubvolumeResolver, discov
 pub struct ScanResult {
     /// Complete validated in-memory index.
     pub index: Index,
-    /// Non-fatal problems discovered while resolving Snapper configs/snapshots.
+    /// Non-fatal problems encountered while scanning (Snapper discovery,
+    /// staleness diagnostics, or a final stale result after retries).
     pub warnings: Vec<String>,
 }
 
@@ -83,16 +84,73 @@ impl SubvolumeResolver for BtrfsSubvolumeResolver {
     }
 }
 
+/// Maximum number of full scan attempts before returning a stale index.
+pub const MAX_SCAN_ATTEMPTS: usize = 3;
+
 /// Scan `mountpoint` and build a JSONL v1 index for the Snapper-visible roots.
 ///
 /// Scope is exactly the Snapper-configured live source root(s) plus their
 /// snapshots. Unrelated subvolumes are not owners; their data shows up in the
 /// `unexplained_data_bytes` bucket instead.
+///
+/// A stale attempt (generation changed anywhere across discovery, extent
+/// scanning, and space usage, or extent accounting diagnostics) is retried up
+/// to [`MAX_SCAN_ATTEMPTS`] total attempts. If an attempt completes cleanly,
+/// its result is returned with no warnings from the discarded attempts. If all
+/// attempts remain stale, the final stale index is returned with warnings
+/// including the attempt count.
 pub fn scan_mountpoint(
     mountpoint: &Path,
     snapper_config_dir: &Path,
 ) -> Result<ScanResult, ScanError> {
     let fs = Btrfs::open(mountpoint)?;
+    scan_with_retries(MAX_SCAN_ATTEMPTS, |_attempt| {
+        scan_once(&fs, mountpoint, snapper_config_dir)
+    })
+}
+
+/// Run up to `max_attempts` attempts, retrying only when an attempt is stale.
+///
+/// Non-fatal warnings alone (for example Snapper discovery warnings) do not
+/// set `stale`, so they never trigger a retry. The attempt count is bounded,
+/// so continuously changing filesystems always terminate.
+fn scan_with_retries<F>(max_attempts: usize, mut attempt: F) -> Result<ScanResult, ScanError>
+where
+    F: FnMut(usize) -> Result<ScanResult, ScanError>,
+{
+    let total_attempts = max_attempts.max(1);
+    let mut attempt_number = 0usize;
+    loop {
+        attempt_number += 1;
+        let mut result = attempt(attempt_number)?;
+        if !result.index.filesystem.stale {
+            return Ok(result);
+        }
+        if attempt_number >= total_attempts {
+            result.index.filesystem.stale = true;
+            let noun = if total_attempts == 1 {
+                "attempt"
+            } else {
+                "attempts"
+            };
+            result.warnings.push(format!(
+                "scan remained stale after {total_attempts} {noun}; returning stale index"
+            ));
+            return Ok(result);
+        }
+    }
+}
+
+/// Perform one complete scan attempt: discover roots, validate them against a
+/// fresh root tree, scan and group data extents, and read space usage.
+fn scan_once(
+    fs: &Btrfs,
+    mountpoint: &Path,
+    snapper_config_dir: &Path,
+) -> Result<ScanResult, ScanError> {
+    // Capture the generation before root enumeration and Snapper discovery so a
+    // Snapshot created while discovering paths cannot be missed silently.
+    let fs_info_start = fs.fs_info()?;
     let root_tree = fs.root_tree()?;
 
     let discovery = discover_snapper(snapper_config_dir, &BtrfsSubvolumeResolver);
@@ -151,34 +209,27 @@ pub fn scan_mountpoint(
         .into_iter()
         .collect();
 
-    let mount_scan = fs.scan(&owner_ids, &TreeSearchConfig::default())?;
+    let mount_scan = fs.scan_grouped(&owner_ids, &TreeSearchConfig::default())?;
     let usage = fs.space_usage()?;
+    // Latest generation observation, after discovery, extent scan, and usage.
     let fs_info_end = fs.fs_info()?;
 
-    let groups: Vec<Group> = mount_scan.scan.groups()?;
-    let accounted_data_bytes: u64 = groups
-        .iter()
-        .fold(0u64, |total, group| total.saturating_add(group.bytes));
-    let stats = &mount_scan.scan.stats;
+    let accounted_data_bytes = mount_scan.accounted_data_bytes;
+    let stats = &mount_scan.stats;
+    let generation_start = fs_info_start.generation;
+    let generation_end = fs_info_end.generation;
+    let generation_changed = generation_start != generation_end;
     let accounted_exceeds_used = accounted_data_bytes > usage.data_used_bytes;
-    let stale = mount_scan.generation_changed()
-        || fs_info_end.generation != mount_scan.fs_info_end.generation
+    let stale = generation_changed
         || stats.missing_count > 0
         || stats.non_data_items > 0
         || stats.ref_length_conflicts > 0
         || stats.length_mismatch_count > 0
         || accounted_exceeds_used;
 
-    if mount_scan.generation_changed() {
+    if generation_changed {
         warnings.push(format!(
-            "filesystem generation changed during scan ({} -> {})",
-            mount_scan.fs_info_start.generation, mount_scan.fs_info_end.generation
-        ));
-    }
-    if fs_info_end.generation != mount_scan.fs_info_end.generation {
-        warnings.push(format!(
-            "filesystem generation changed after scan ({} -> {})",
-            mount_scan.fs_info_end.generation, fs_info_end.generation
+            "filesystem generation changed during scan ({generation_start} -> {generation_end})"
         ));
     }
     if stats.missing_count > 0 {
@@ -228,10 +279,10 @@ pub fn scan_mountpoint(
     let index = Index {
         scanned_at: format_unix_utc(unix_now()),
         filesystem: Filesystem {
-            uuid: mount_scan.fs_info_start.uuid.clone(),
+            uuid: fs_info_start.uuid.clone(),
             mountpoint: mountpoint_string,
-            generation_start: mount_scan.fs_info_start.generation,
-            generation_end: fs_info_end.generation,
+            generation_start,
+            generation_end,
             stale,
         },
         snapshots,
@@ -243,7 +294,7 @@ pub fn scan_mountpoint(
             metadata_used_bytes: usage.metadata_used_bytes,
             system_used_bytes: usage.system_used_bytes,
         },
-        groups,
+        groups: mount_scan.groups,
     };
 
     Ok(ScanResult { index, warnings })
@@ -283,6 +334,141 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_scan_result(stale: bool, warnings: &[&str], generation: u64) -> ScanResult {
+        ScanResult {
+            index: Index {
+                scanned_at: "2026-12-29T12:00:00Z".to_string(),
+                filesystem: Filesystem {
+                    uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+                    mountpoint: "/".to_string(),
+                    generation_start: generation,
+                    generation_end: if stale { generation + 1 } else { generation },
+                    stale,
+                },
+                snapshots: Vec::new(),
+                live_roots: Vec::new(),
+                totals: Totals::default(),
+                groups: Vec::new(),
+            },
+            warnings: warnings
+                .iter()
+                .map(|warning| (*warning).to_string())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn stale_attempt_retries_and_clean_attempt_discards_aborted_warnings() {
+        let mut attempts = 0usize;
+        let result = scan_with_retries(3, |attempt| {
+            attempts += 1;
+            match attempt {
+                1 => Ok(test_scan_result(
+                    true,
+                    &["attempt 1 generation changed"],
+                    10,
+                )),
+                2 => Ok(test_scan_result(false, &["snapper discovery warning"], 12)),
+                other => panic!("unexpected attempt {other}"),
+            }
+        })
+        .expect("retry succeeds");
+
+        assert_eq!(attempts, 2);
+        assert!(!result.index.filesystem.stale);
+        assert_eq!(result.index.filesystem.generation_start, 12);
+        assert_eq!(result.index.filesystem.generation_end, 12);
+        assert_eq!(result.warnings, vec!["snapper discovery warning"]);
+    }
+
+    #[test]
+    fn clean_first_attempt_does_not_retry() {
+        let mut attempts = 0usize;
+        let result = scan_with_retries(3, |_| {
+            attempts += 1;
+            Ok(test_scan_result(false, &[], 7))
+        })
+        .expect("clean scan succeeds");
+
+        assert_eq!(attempts, 1);
+        assert!(!result.index.filesystem.stale);
+    }
+
+    #[test]
+    fn non_fatal_warnings_alone_do_not_trigger_retries() {
+        let mut attempts = 0usize;
+        let result = scan_with_retries(3, |_| {
+            attempts += 1;
+            Ok(test_scan_result(
+                false,
+                &["missing Snapper config", "snapshot metadata skipped"],
+                9,
+            ))
+        })
+        .expect("clean scan with warnings succeeds");
+
+        assert_eq!(attempts, 1);
+        assert!(!result.index.filesystem.stale);
+        assert_eq!(
+            result.warnings,
+            vec!["missing Snapper config", "snapshot metadata skipped"]
+        );
+    }
+
+    #[test]
+    fn always_stale_returns_final_index_with_attempt_count_and_bound() {
+        let mut attempts = 0usize;
+        let result = scan_with_retries(3, |attempt| {
+            attempts += 1;
+            let mut result = test_scan_result(true, &[], 10 + attempt as u64);
+            result.warnings.push(format!("attempt {attempt} stale"));
+            Ok(result)
+        })
+        .expect("stale final result is returned");
+
+        assert_eq!(attempts, 3, "attempts must be bounded by max_attempts");
+        assert!(result.index.filesystem.stale);
+        assert_eq!(result.index.filesystem.generation_start, 13);
+        assert_eq!(result.index.filesystem.generation_end, 14);
+        let warnings = result.warnings.join("\n");
+        assert!(warnings.contains("attempt 3 stale"), "{warnings}");
+        assert!(warnings.contains("after 3 attempts"), "{warnings}");
+        assert!(!warnings.contains("attempt 1 stale"), "{warnings}");
+        assert!(!warnings.contains("attempt 2 stale"), "{warnings}");
+    }
+
+    #[test]
+    fn attempt_bound_clamps_to_at_least_one_attempt() {
+        let mut attempts = 0usize;
+        let result = scan_with_retries(0, |_| {
+            attempts += 1;
+            Ok(test_scan_result(true, &["still stale"], 4))
+        })
+        .expect("single stale attempt returns");
+
+        assert_eq!(attempts, 1);
+        assert!(result.index.filesystem.stale);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("after 1 attempt"))
+        );
+    }
+
+    #[test]
+    fn scan_errors_abort_without_retrying() {
+        let mut attempts = 0usize;
+        let error = scan_with_retries(3, |_| -> Result<ScanResult, ScanError> {
+            attempts += 1;
+            Err(ScanError::Btrfs(BtrfsError::Malformed("boom".to_string())))
+        })
+        .expect_err("errors propagate");
+
+        assert_eq!(attempts, 1);
+        assert!(error.to_string().contains("boom"));
+    }
 
     #[test]
     fn formats_unix_timestamps_as_rfc3339_utc() {

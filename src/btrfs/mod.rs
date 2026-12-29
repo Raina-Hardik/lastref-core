@@ -33,7 +33,8 @@ pub use roots::{
     read_mountinfo, read_space_usage, resolve_path, subvol_info_fd, summarize_space_info,
 };
 pub use scan::{
-    ExtentScan, ExtentScanStats, MountScan, open_and_scan, scan_extents, scan_extents_with_io,
+    CompactOwners, ExtentScan, ExtentScanStats, GroupedScan, INLINE_OWNER_CAPACITY, MountScan,
+    open_and_scan, scan_extents, scan_extents_with_io, scan_grouped, scan_grouped_with_io,
 };
 pub use tree_search::{
     DEFAULT_BUFFER_SIZE, DEFAULT_MAX_BUFFER_SIZE, DEFAULT_MAX_OVERFLOW_RETRIES, DEFAULT_NR_ITEMS,
@@ -140,6 +141,16 @@ impl Btrfs {
             fs_info_end,
             scan,
         })
+    }
+
+    /// Scan data extents and return grouped totals directly, avoiding
+    /// per-extent owner Vec allocations and a second grouping pass.
+    pub fn scan_grouped(
+        &self,
+        root_ids: &[u64],
+        config: &TreeSearchConfig,
+    ) -> Result<GroupedScan, BtrfsError> {
+        scan::scan_grouped(self.fd(), root_ids, config)
     }
 
     /// Resolve a path inside a Btrfs mount to subvolume info via
