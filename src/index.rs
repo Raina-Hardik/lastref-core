@@ -1,11 +1,14 @@
-//! JSONL v1 index format: validation, compact/pretty output, and atomic file
-//! writing.
+//! JSONL v2 index format: validation, compact/pretty output, and atomic file
+//! writing. Version 1 indexes are still readable and are converted on load.
 //!
 //! The on-disk format is a UTF-8 JSON Lines stream:
 //!
 //! 1. A single `header` record describing the scan, filesystem, owners, and
-//!    totals.
-//! 2. Zero or more `group` records, one per identical owner set.
+//!    totals (including metadata accounting buckets in v2).
+//! 2. Zero or more `group` records, one per identical data owner set.
+//! 3. Zero or more `metadata_group` records, one per identical metadata owner
+//!    set (v2 only).
+//! 4. Zero or more `file` records with optional per-file detail (v2 only).
 //!
 //! Both records are compact single-line JSON in files. Pretty output is meant
 //! for human inspection on stdout and is still a stream of valid JSON values
@@ -20,12 +23,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::model::{Filesystem, Group, Index, LiveRoot, Snapshot, Totals};
+use crate::model::{FileDetail, Filesystem, Group, Index, LiveRoot, Snapshot, Totals};
 
 /// Marker stored in the `format` field of every index header.
 pub const INDEX_FORMAT: &str = "lastref-index";
-/// Version supported by this build.
-pub const INDEX_VERSION: u32 = 1;
+/// Version emitted by this build. Versions 1 and 2 are accepted when reading.
+pub const INDEX_VERSION: u32 = 2;
 
 /// Errors returned while reading, validating, or writing an index.
 #[derive(Debug)]
@@ -57,7 +60,7 @@ impl fmt::Display for IndexError {
             }
             Self::UnsupportedVersion { version } => write!(
                 f,
-                "unsupported index version {version} (this build supports version {INDEX_VERSION})"
+                "unsupported index version {version} (this build supports versions 1 and 2)"
             ),
             Self::Invalid(message) => write!(f, "invalid index: {message}"),
         }
@@ -104,6 +107,29 @@ struct HeaderRecord {
     totals: Totals,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V1Totals {
+    accounted_data_bytes: u64,
+    unexplained_data_bytes: u64,
+    data_used_bytes: u64,
+    metadata_used_bytes: u64,
+    system_used_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V1HeaderRecord {
+    kind: String,
+    format: String,
+    version: u64,
+    scanned_at: String,
+    filesystem: Filesystem,
+    snapshots: Vec<Snapshot>,
+    live_roots: Vec<LiveRoot>,
+    totals: V1Totals,
+}
+
 #[derive(Serialize)]
 struct GroupRecordRef<'a> {
     kind: &'static str,
@@ -117,6 +143,27 @@ struct GroupRecord {
     kind: String,
     owners: Vec<u64>,
     bytes: u64,
+}
+
+#[derive(Serialize)]
+struct FileRecordRef<'a> {
+    kind: &'static str,
+    root_id: u64,
+    path: &'a str,
+    bytes: u64,
+    exclusive_bytes: u64,
+    shared_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRecord {
+    kind: String,
+    root_id: u64,
+    path: String,
+    bytes: u64,
+    exclusive_bytes: u64,
+    shared_bytes: u64,
 }
 
 fn malformed(line: usize, message: impl Into<String>) -> IndexError {
@@ -138,8 +185,8 @@ fn required_str<'a>(
     }
 }
 
-fn parse_header(value: Value, line: usize) -> Result<Index, IndexError> {
-    {
+fn parse_header(value: Value, line: usize) -> Result<(Index, u64), IndexError> {
+    let version = {
         let object = value
             .as_object()
             .ok_or_else(|| malformed(line, "expected header JSON object"))?;
@@ -163,66 +210,110 @@ fn parse_header(value: Value, line: usize) -> Result<Index, IndexError> {
         let version = version_value
             .as_u64()
             .ok_or_else(|| malformed(line, "field `version` must be a non-negative integer"))?;
-        if version != u64::from(INDEX_VERSION) {
+        if version != 1 && version != u64::from(INDEX_VERSION) {
             return Err(IndexError::UnsupportedVersion { version });
         }
-    }
+        version
+    };
 
-    let record: HeaderRecord = serde_json::from_value(value)
-        .map_err(|error| malformed(line, format!("invalid header record: {error}")))?;
-    if record.kind != "header"
-        || record.format != INDEX_FORMAT
-        || record.version != u64::from(INDEX_VERSION)
-    {
-        return Err(malformed(line, "header record fields are inconsistent"));
-    }
-    let HeaderRecord {
-        kind: _,
-        format: _,
-        version: _,
-        scanned_at,
-        filesystem,
-        snapshots,
-        live_roots,
-        totals,
-    } = record;
-
-    let index = Index {
-        scanned_at,
-        filesystem,
-        snapshots,
-        live_roots,
-        totals,
-        groups: Vec::new(),
+    let index = if version == 1 {
+        let record: V1HeaderRecord = serde_json::from_value(value)
+            .map_err(|error| malformed(line, format!("invalid header record: {error}")))?;
+        if record.kind != "header" || record.format != INDEX_FORMAT || record.version != 1 {
+            return Err(malformed(line, "header record fields are inconsistent"));
+        }
+        let V1HeaderRecord {
+            kind: _,
+            format: _,
+            version: _,
+            scanned_at,
+            filesystem,
+            snapshots,
+            live_roots,
+            totals,
+        } = record;
+        let V1Totals {
+            accounted_data_bytes,
+            unexplained_data_bytes,
+            data_used_bytes,
+            metadata_used_bytes,
+            system_used_bytes,
+        } = totals;
+        Index {
+            scanned_at,
+            filesystem,
+            snapshots,
+            live_roots,
+            totals: Totals {
+                accounted_data_bytes,
+                unexplained_data_bytes,
+                data_used_bytes,
+                metadata_used_bytes,
+                system_used_bytes,
+                // v1 had no metadata attribution: treat all metadata as
+                // unexplained so the v2 accounting invariant holds.
+                accounted_metadata_bytes: 0,
+                unexplained_metadata_bytes: metadata_used_bytes,
+            },
+            groups: Vec::new(),
+            metadata_groups: Vec::new(),
+            files: Vec::new(),
+        }
+    } else {
+        let record: HeaderRecord = serde_json::from_value(value)
+            .map_err(|error| malformed(line, format!("invalid header record: {error}")))?;
+        if record.kind != "header"
+            || record.format != INDEX_FORMAT
+            || record.version != u64::from(INDEX_VERSION)
+        {
+            return Err(malformed(line, "header record fields are inconsistent"));
+        }
+        let HeaderRecord {
+            kind: _,
+            format: _,
+            version: _,
+            scanned_at,
+            filesystem,
+            snapshots,
+            live_roots,
+            totals,
+        } = record;
+        Index {
+            scanned_at,
+            filesystem,
+            snapshots,
+            live_roots,
+            totals,
+            groups: Vec::new(),
+            metadata_groups: Vec::new(),
+            files: Vec::new(),
+        }
     };
     validate_metadata(&index).map_err(|message| malformed(line, message))?;
-    Ok(index)
+    Ok((index, version))
 }
 
-fn parse_group(
+enum ParsedRecord {
+    Group(Group),
+    MetadataGroup(Group),
+    File(FileDetail),
+}
+
+fn parse_group_record(
     value: Value,
     line: usize,
     known_owners: &BTreeSet<u64>,
+    expected_kind: &str,
 ) -> Result<Group, IndexError> {
-    {
-        let object = value
-            .as_object()
-            .ok_or_else(|| malformed(line, "expected group JSON object"))?;
-        let kind = required_str(object, "kind", line)?;
-        if kind != "group" {
-            return Err(malformed(
-                line,
-                format!("unknown record kind {kind:?} (expected \"group\")"),
-            ));
-        }
-    }
-
     let record: GroupRecord = serde_json::from_value(value)
-        .map_err(|error| malformed(line, format!("invalid group record: {error}")))?;
-    if record.kind != "group" {
+        .map_err(|error| malformed(line, format!("invalid {expected_kind} record: {error}")))?;
+    if record.kind != expected_kind {
         return Err(malformed(
             line,
-            format!("unknown record kind {:?} (expected \"group\")", record.kind),
+            format!(
+                "unknown record kind {:?} (expected {expected_kind:?})",
+                record.kind
+            ),
         ));
     }
     let GroupRecord {
@@ -236,21 +327,108 @@ fn parse_group(
         if !known_owners.contains(&owner) {
             return Err(malformed(
                 line,
-                format!("group references unknown owner root id {owner}"),
+                format!("{expected_kind} references unknown owner root id {owner}"),
             ));
         }
     }
     Ok(group)
 }
 
+fn parse_file_record(
+    value: Value,
+    line: usize,
+    known_owners: &BTreeSet<u64>,
+) -> Result<FileDetail, IndexError> {
+    let record: FileRecord = serde_json::from_value(value)
+        .map_err(|error| malformed(line, format!("invalid file record: {error}")))?;
+    if record.kind != "file" {
+        return Err(malformed(
+            line,
+            format!("unknown record kind {:?} (expected \"file\")", record.kind),
+        ));
+    }
+    let FileRecord {
+        kind: _,
+        root_id,
+        path,
+        bytes,
+        exclusive_bytes,
+        shared_bytes,
+    } = record;
+    let file = FileDetail {
+        root_id,
+        path,
+        bytes,
+        exclusive_bytes,
+        shared_bytes,
+    };
+    validate_file_detail(&file).map_err(|message| malformed(line, message))?;
+    if !known_owners.contains(&file.root_id) {
+        return Err(malformed(
+            line,
+            format!("file references unknown owner root id {}", file.root_id),
+        ));
+    }
+    Ok(file)
+}
+
+fn parse_record(
+    value: Value,
+    line: usize,
+    known_owners: &BTreeSet<u64>,
+    version: u64,
+) -> Result<ParsedRecord, IndexError> {
+    let kind = {
+        let object = value
+            .as_object()
+            .ok_or_else(|| malformed(line, "expected record JSON object"))?;
+        required_str(object, "kind", line)?.to_string()
+    };
+    match (version, kind.as_str()) {
+        (1, "group") | (2, "group") => Ok(ParsedRecord::Group(parse_group_record(
+            value,
+            line,
+            known_owners,
+            "group",
+        )?)),
+        (2, "metadata_group") => Ok(ParsedRecord::MetadataGroup(parse_group_record(
+            value,
+            line,
+            known_owners,
+            "metadata_group",
+        )?)),
+        (2, "file") => Ok(ParsedRecord::File(parse_file_record(
+            value,
+            line,
+            known_owners,
+        )?)),
+        (1, "metadata_group") | (1, "file") => Err(malformed(
+            line,
+            format!(
+                "record kind {kind:?} is not supported in index version 1 (requires version 2)"
+            ),
+        )),
+        _ => Err(malformed(line, format!("unknown record kind {kind:?}"))),
+    }
+}
+
 /// Read and validate an index from a compact JSONL reader.
+///
+/// Accepts both v1 and v2 indexes. A v1 index is converted in memory to the
+/// v2 model with empty metadata groups and no file detail; all v1 metadata
+/// bytes become `unexplained_metadata_bytes`.
 pub fn read_index<R: BufRead>(mut reader: R) -> Result<Index, IndexError> {
     let mut buffer = Vec::new();
     let mut line_number = 0usize;
     let mut header: Option<Index> = None;
+    let mut version = 0u64;
     let mut known_owners = BTreeSet::new();
     let mut groups = Vec::new();
+    let mut metadata_groups = Vec::new();
+    let mut files = Vec::new();
     let mut seen_owner_sets: BTreeSet<Vec<u64>> = BTreeSet::new();
+    let mut seen_metadata_owner_sets: BTreeSet<Vec<u64>> = BTreeSet::new();
+    let mut seen_files: BTreeSet<(u64, String)> = BTreeSet::new();
 
     loop {
         buffer.clear();
@@ -279,23 +457,50 @@ pub fn read_index<R: BufRead>(mut reader: R) -> Result<Index, IndexError> {
             .map_err(|error| malformed(line_number, format!("invalid JSON: {error}")))?;
 
         if header.is_none() {
-            let index = parse_header(value, line_number)?;
+            let (index, parsed_version) = parse_header(value, line_number)?;
             known_owners = index.owner_root_ids();
+            version = parsed_version;
             header = Some(index);
         } else {
-            let group = parse_group(value, line_number, &known_owners)?;
-            if !seen_owner_sets.insert(group.owners.clone()) {
-                return Err(malformed(
-                    line_number,
-                    format!("duplicate group for owners {:?}", group.owners),
-                ));
+            match parse_record(value, line_number, &known_owners, version)? {
+                ParsedRecord::Group(group) => {
+                    if !seen_owner_sets.insert(group.owners.clone()) {
+                        return Err(malformed(
+                            line_number,
+                            format!("duplicate group for owners {:?}", group.owners),
+                        ));
+                    }
+                    groups.push(group);
+                }
+                ParsedRecord::MetadataGroup(group) => {
+                    if !seen_metadata_owner_sets.insert(group.owners.clone()) {
+                        return Err(malformed(
+                            line_number,
+                            format!("duplicate metadata group for owners {:?}", group.owners),
+                        ));
+                    }
+                    metadata_groups.push(group);
+                }
+                ParsedRecord::File(file) => {
+                    if !seen_files.insert((file.root_id, file.path.clone())) {
+                        return Err(malformed(
+                            line_number,
+                            format!(
+                                "duplicate file record for root id {} path {:?}",
+                                file.root_id, file.path
+                            ),
+                        ));
+                    }
+                    files.push(file);
+                }
             }
-            groups.push(group);
         }
     }
 
     let mut index = header.ok_or_else(|| malformed(1, "empty input: missing header record"))?;
     index.groups = groups;
+    index.metadata_groups = metadata_groups;
+    index.files = files;
     validate_groups_and_totals(&index)
         .map_err(|message| malformed(1, format!("invalid index: {message}")))?;
     Ok(index)
@@ -312,7 +517,7 @@ pub fn read_index_file(path: &Path) -> Result<Index, IndexError> {
     read_index(BufReader::new(file))
 }
 
-/// Validate an in-memory index against the v1 invariants.
+/// Validate an in-memory index against the v2 invariants.
 pub fn validate_index(index: &Index) -> Result<(), IndexError> {
     validate_metadata(index).map_err(IndexError::Invalid)?;
     validate_groups_and_totals(index).map_err(IndexError::Invalid)
@@ -421,6 +626,32 @@ fn validate_group(group: &Group) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_file_detail(file: &FileDetail) -> Result<(), String> {
+    if file.path.is_empty() {
+        return Err("file `path` must not be empty".to_string());
+    }
+    if !file.path.starts_with('/') {
+        return Err(format!(
+            "file `path` {:?} must be absolute and start with '/'",
+            file.path
+        ));
+    }
+    if file.path.contains('\0') {
+        return Err("file `path` must not contain NUL".to_string());
+    }
+    let total = file
+        .exclusive_bytes
+        .checked_add(file.shared_bytes)
+        .ok_or_else(|| "file `exclusive_bytes` + `shared_bytes` overflows u64".to_string())?;
+    if total != file.bytes {
+        return Err(format!(
+            "file `bytes` is {}, but exclusive_bytes + shared_bytes is {total}",
+            file.bytes
+        ));
+    }
+    Ok(())
+}
+
 fn validate_groups_and_totals(index: &Index) -> Result<(), String> {
     let known_owners = index.owner_root_ids();
     let mut seen_owner_sets: BTreeSet<&[u64]> = BTreeSet::new();
@@ -446,10 +677,55 @@ fn validate_groups_and_totals(index: &Index) -> Result<(), String> {
             .ok_or_else(|| format!("group {position}: accounted byte total overflows u64"))?;
     }
 
+    let mut seen_metadata_owner_sets: BTreeSet<&[u64]> = BTreeSet::new();
+    let mut accounted_metadata = 0u64;
+    for (position, group) in index.metadata_groups.iter().enumerate() {
+        validate_group(group).map_err(|message| format!("metadata group {position}: {message}"))?;
+        for &owner in &group.owners {
+            if !known_owners.contains(&owner) {
+                return Err(format!(
+                    "metadata group {position}: references unknown owner root id {owner}"
+                ));
+            }
+        }
+        if !seen_metadata_owner_sets.insert(group.owners.as_slice()) {
+            return Err(format!(
+                "metadata group {position}: duplicate metadata group for owners {:?}",
+                group.owners
+            ));
+        }
+        accounted_metadata = accounted_metadata.checked_add(group.bytes).ok_or_else(|| {
+            format!("metadata group {position}: accounted byte total overflows u64")
+        })?;
+    }
+
+    let mut seen_files: BTreeSet<(u64, &str)> = BTreeSet::new();
+    for (position, file) in index.files.iter().enumerate() {
+        validate_file_detail(file).map_err(|message| format!("file {position}: {message}"))?;
+        if !known_owners.contains(&file.root_id) {
+            return Err(format!(
+                "file {position}: references unknown owner root id {}",
+                file.root_id
+            ));
+        }
+        if !seen_files.insert((file.root_id, file.path.as_str())) {
+            return Err(format!(
+                "file {position}: duplicate file for root id {} path {:?}",
+                file.root_id, file.path
+            ));
+        }
+    }
+
     if index.totals.accounted_data_bytes != accounted {
         return Err(format!(
             "`totals.accounted_data_bytes` is {}, but groups sum to {accounted}",
             index.totals.accounted_data_bytes
+        ));
+    }
+    if index.totals.accounted_metadata_bytes != accounted_metadata {
+        return Err(format!(
+            "`totals.accounted_metadata_bytes` is {}, but metadata groups sum to {accounted_metadata}",
+            index.totals.accounted_metadata_bytes
         ));
     }
     if !index.filesystem.stale {
@@ -462,6 +738,17 @@ fn validate_groups_and_totals(index: &Index) -> Result<(), String> {
             return Err(format!(
                 "`totals.data_used_bytes` is {}, but accounted + unexplained is {expected_used}",
                 index.totals.data_used_bytes
+            ));
+        }
+        let expected_metadata_used = index
+            .totals
+            .accounted_metadata_bytes
+            .checked_add(index.totals.unexplained_metadata_bytes)
+            .ok_or_else(|| "`totals` metadata byte sum overflows u64".to_string())?;
+        if expected_metadata_used != index.totals.metadata_used_bytes {
+            return Err(format!(
+                "`totals.metadata_used_bytes` is {}, but accounted + unexplained is {expected_metadata_used}",
+                index.totals.metadata_used_bytes
             ));
         }
     }
@@ -502,20 +789,45 @@ fn header_record(index: &Index) -> HeaderRecordRef<'_> {
     }
 }
 
-fn write_compact_unchecked<W: Write>(index: &Index, writer: &mut W) -> Result<(), IndexError> {
-    write_json_record(writer, &header_record(index), false)?;
+fn write_records<W: Write>(index: &Index, writer: &mut W, pretty: bool) -> Result<(), IndexError> {
+    write_json_record(writer, &header_record(index), pretty)?;
     for group in &index.groups {
         let record = GroupRecordRef {
             kind: "group",
             owners: &group.owners,
             bytes: group.bytes,
         };
-        write_json_record(writer, &record, false)?;
+        write_json_record(writer, &record, pretty)?;
+    }
+    for group in &index.metadata_groups {
+        let record = GroupRecordRef {
+            kind: "metadata_group",
+            owners: &group.owners,
+            bytes: group.bytes,
+        };
+        write_json_record(writer, &record, pretty)?;
+    }
+    for file in &index.files {
+        let record = FileRecordRef {
+            kind: "file",
+            root_id: file.root_id,
+            path: file.path.as_str(),
+            bytes: file.bytes,
+            exclusive_bytes: file.exclusive_bytes,
+            shared_bytes: file.shared_bytes,
+        };
+        write_json_record(writer, &record, pretty)?;
     }
     Ok(())
 }
 
+fn write_compact_unchecked<W: Write>(index: &Index, writer: &mut W) -> Result<(), IndexError> {
+    write_records(index, writer, false)
+}
+
 /// Write an index as compact JSONL (one JSON record per line) to `writer`.
+///
+/// Always emits the v2 schema.
 pub fn write_index_compact<W: Write>(index: &Index, writer: W) -> Result<(), IndexError> {
     validate_index(index)?;
     let mut writer = writer;
@@ -527,20 +839,11 @@ pub fn write_index_compact<W: Write>(index: &Index, writer: W) -> Result<(), Ind
 /// Each record is formatted with indentation and terminated by a newline, so
 /// the output is human-readable and remains a valid stream of JSON values for
 /// `jq` and similar tools. This is not the compact on-disk JSONL format;
-/// [`read_index`] expects the compact format.
+/// [`read_index`] expects the compact format. Always emits the v2 schema.
 pub fn write_index_pretty<W: Write>(index: &Index, writer: W) -> Result<(), IndexError> {
     validate_index(index)?;
     let mut writer = writer;
-    write_json_record(&mut writer, &header_record(index), true)?;
-    for group in &index.groups {
-        let record = GroupRecordRef {
-            kind: "group",
-            owners: &group.owners,
-            bytes: group.bytes,
-        };
-        write_json_record(&mut writer, &record, true)?;
-    }
-    Ok(())
+    write_records(index, &mut writer, true)
 }
 
 /// Serialize an index to a compact JSONL string.
@@ -616,32 +919,50 @@ pub fn write_index_file_atomic(path: &Path, index: &Index) -> Result<(), IndexEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Group;
+    use crate::model::{FileDetail, Group};
 
-    const FIXTURE: &str = include_str!("../tests/fixtures/index-v1.jsonl");
+    const V1_FIXTURE: &str = include_str!("../tests/fixtures/index-v1.jsonl");
+    const V2_FIXTURE: &str = include_str!("../tests/fixtures/index-v2.jsonl");
 
     fn fixture_index() -> Index {
-        read_index_str(FIXTURE).unwrap()
+        read_index_str(V2_FIXTURE).unwrap()
     }
 
-    fn header_value() -> Value {
-        serde_json::from_str(FIXTURE.lines().next().unwrap()).unwrap()
+    fn v1_fixture_index() -> Index {
+        read_index_str(V1_FIXTURE).unwrap()
     }
 
-    fn fixture_with_header(header: &Value) -> String {
+    fn header_value(fixture: &str) -> Value {
+        serde_json::from_str(fixture.lines().next().unwrap()).unwrap()
+    }
+
+    fn fixture_with_header(fixture: &str, header: &Value) -> String {
         let mut output = serde_json::to_string(header).unwrap();
         output.push('\n');
-        for line in FIXTURE.lines().skip(1) {
+        for line in fixture.lines().skip(1) {
             output.push_str(line);
             output.push('\n');
         }
         output
     }
 
-    fn mutated_fixture(mutate: impl FnOnce(&mut Map<String, Value>)) -> String {
-        let mut value = header_value();
+    fn mutated_fixture_for(fixture: &str, mutate: impl FnOnce(&mut Map<String, Value>)) -> String {
+        let mut value = header_value(fixture);
         mutate(value.as_object_mut().unwrap());
-        fixture_with_header(&value)
+        fixture_with_header(fixture, &value)
+    }
+
+    fn mutated_fixture(mutate: impl FnOnce(&mut Map<String, Value>)) -> String {
+        mutated_fixture_for(V2_FIXTURE, mutate)
+    }
+
+    fn mutated_v1_fixture(mutate: impl FnOnce(&mut Map<String, Value>)) -> String {
+        mutated_fixture_for(V1_FIXTURE, mutate)
+    }
+
+    fn fixture_with_record(record: &str) -> String {
+        let header = header_value(V2_FIXTURE);
+        format!("{}\n{record}\n", serde_json::to_string(&header).unwrap())
     }
 
     fn assert_malformed(input: &str, expected_line: usize, needle: &str) {
@@ -659,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_fixture_reads_with_expected_fields_and_round_trips_exactly() {
+    fn golden_v2_fixture_reads_with_expected_fields_and_round_trips_exactly() {
         let index = fixture_index();
 
         assert_eq!(index.scanned_at, "2026-12-29T12:00:00Z");
@@ -704,8 +1025,107 @@ mod tests {
                 accounted_data_bytes: 12288,
                 unexplained_data_bytes: 4096,
                 data_used_bytes: 16384,
+                metadata_used_bytes: 8192,
+                system_used_bytes: 64,
+                accounted_metadata_bytes: 6144,
+                unexplained_metadata_bytes: 2048,
+            }
+        );
+        assert_eq!(
+            index.groups,
+            vec![
+                Group {
+                    owners: vec![256],
+                    bytes: 2048,
+                },
+                Group {
+                    owners: vec![256, 257],
+                    bytes: 4096,
+                },
+                Group {
+                    owners: vec![257],
+                    bytes: 2048,
+                },
+                Group {
+                    owners: vec![257, 258],
+                    bytes: 4096,
+                },
+            ]
+        );
+        assert_eq!(
+            index.metadata_groups,
+            vec![
+                Group {
+                    owners: vec![256, 257],
+                    bytes: 1024,
+                },
+                Group {
+                    owners: vec![257],
+                    bytes: 1024,
+                },
+                Group {
+                    owners: vec![257, 258],
+                    bytes: 2048,
+                },
+                Group {
+                    owners: vec![258],
+                    bytes: 2048,
+                },
+            ]
+        );
+        assert_eq!(
+            index.files,
+            vec![
+                FileDetail {
+                    root_id: 256,
+                    path: "/dir/other.bin".to_string(),
+                    bytes: 2048,
+                    exclusive_bytes: 2048,
+                    shared_bytes: 0,
+                },
+                FileDetail {
+                    root_id: 256,
+                    path: "/file.bin".to_string(),
+                    bytes: 8192,
+                    exclusive_bytes: 4096,
+                    shared_bytes: 4096,
+                },
+                FileDetail {
+                    root_id: 257,
+                    path: "/file.bin".to_string(),
+                    bytes: 8192,
+                    exclusive_bytes: 0,
+                    shared_bytes: 8192,
+                },
+                FileDetail {
+                    root_id: 258,
+                    path: "/snap-only.txt".to_string(),
+                    bytes: 1024,
+                    exclusive_bytes: 1024,
+                    shared_bytes: 0,
+                },
+            ]
+        );
+        assert!(index.has_detail());
+
+        assert!(validate_index(&index).is_ok());
+        assert_eq!(to_jsonl_compact(&index).unwrap(), V2_FIXTURE);
+    }
+
+    #[test]
+    fn golden_v1_fixture_reads_converts_and_writes_as_v2() {
+        let index = v1_fixture_index();
+
+        assert_eq!(
+            index.totals,
+            Totals {
+                accounted_data_bytes: 12288,
+                unexplained_data_bytes: 4096,
+                data_used_bytes: 16384,
                 metadata_used_bytes: 2048,
                 system_used_bytes: 64,
+                accounted_metadata_bytes: 0,
+                unexplained_metadata_bytes: 2048,
             }
         );
         assert_eq!(
@@ -729,9 +1149,45 @@ mod tests {
                 },
             ]
         );
-
+        assert!(index.metadata_groups.is_empty());
+        assert!(index.files.is_empty());
+        assert!(!index.has_detail());
         assert!(validate_index(&index).is_ok());
-        assert_eq!(to_jsonl_compact(&index).unwrap(), FIXTURE);
+
+        let compact = to_jsonl_compact(&index).unwrap();
+        assert_ne!(compact, V1_FIXTURE);
+        let header: Value = serde_json::from_str(compact.lines().next().unwrap()).unwrap();
+        assert_eq!(header["version"], 2);
+        assert_eq!(header["totals"]["accounted_metadata_bytes"], 0);
+        assert_eq!(header["totals"]["unexplained_metadata_bytes"], 2048);
+        assert!(
+            compact
+                .lines()
+                .skip(1)
+                .all(|line| line.contains("\"kind\":\"group\""))
+        );
+        assert_eq!(compact.lines().count(), 1 + index.groups.len());
+        assert_eq!(read_index_str(&compact).unwrap(), index);
+    }
+
+    #[test]
+    fn v1_rejects_v2_record_kinds() {
+        let header = V1_FIXTURE.lines().next().unwrap();
+        for record in [
+            "{\"kind\":\"metadata_group\",\"owners\":[257],\"bytes\":1}",
+            "{\"kind\":\"file\",\"root_id\":256,\"path\":\"/file.bin\",\"bytes\":4096,\"exclusive_bytes\":4096,\"shared_bytes\":0}",
+        ] {
+            let input = format!("{header}\n{record}\n");
+            assert_malformed(&input, 2, "not supported in index version 1");
+        }
+    }
+
+    #[test]
+    fn v1_header_stays_strict_about_unknown_totals_fields() {
+        let input = mutated_v1_fixture(|header| {
+            header["totals"]["accounted_metadata_bytes"] = Value::from(0);
+        });
+        assert_malformed(&input, 1, "unknown field `accounted_metadata_bytes`");
     }
 
     #[test]
@@ -742,6 +1198,13 @@ mod tests {
         assert_eq!(index.freed_bytes([257, 258]), 6144);
         assert_eq!(index.freed_bytes([256]), 0);
         assert_eq!(index.freed_bytes([256, 257, 258]), 6144);
+
+        assert_eq!(index.freed_metadata_bytes([257]), 1024);
+        assert_eq!(index.freed_metadata_bytes([258]), 2048);
+        assert_eq!(index.freed_metadata_bytes([257, 258]), 5120);
+        assert_eq!(index.freed_metadata_bytes([256]), 0);
+        assert_eq!(index.freed_metadata_bytes([256, 257, 258]), 5120);
+        assert_eq!(index.freed_metadata_bytes([999, 257]), 1024);
     }
 
     #[test]
@@ -750,7 +1213,7 @@ mod tests {
 
         let mut compact = Vec::new();
         write_index_compact(&index, &mut compact).unwrap();
-        assert_eq!(compact, FIXTURE.as_bytes());
+        assert_eq!(compact, V2_FIXTURE.as_bytes());
         assert_eq!(to_jsonl_compact(&index).unwrap().as_bytes(), compact);
 
         let mut pretty = Vec::new();
@@ -758,15 +1221,36 @@ mod tests {
         let pretty_string = String::from_utf8(pretty).unwrap();
         assert_eq!(to_jsonl_pretty(&index).unwrap(), pretty_string);
         assert!(pretty_string.contains("\n  \"kind\": \"header\""));
+        assert!(pretty_string.contains("\"kind\": \"metadata_group\""));
+        assert!(pretty_string.contains("\"kind\": \"file\""));
         assert!(pretty_string.ends_with("}\n"));
 
         let values: Vec<Value> = serde_json::Deserializer::from_str(&pretty_string)
             .into_iter::<Value>()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(values.len(), index.groups.len() + 1);
+        assert_eq!(
+            values.len(),
+            1 + index.groups.len() + index.metadata_groups.len() + index.files.len()
+        );
         assert_eq!(values[0]["kind"], "header");
-        assert!(values[1..].iter().all(|value| value["kind"] == "group"));
+        let group_count = index.groups.len();
+        let metadata_count = index.metadata_groups.len();
+        assert!(
+            values[1..1 + group_count]
+                .iter()
+                .all(|value| value["kind"] == "group")
+        );
+        assert!(
+            values[1 + group_count..1 + group_count + metadata_count]
+                .iter()
+                .all(|value| value["kind"] == "metadata_group")
+        );
+        assert!(
+            values[1 + group_count + metadata_count..]
+                .iter()
+                .all(|value| value["kind"] == "file")
+        );
     }
 
     #[test]
@@ -780,6 +1264,8 @@ mod tests {
         index.snapshots[1].config = None;
         index.totals.unexplained_data_bytes = 99;
         index.totals.data_used_bytes = index.totals.accounted_data_bytes + 99;
+        index.totals.unexplained_metadata_bytes = 77;
+        index.totals.metadata_used_bytes = index.totals.accounted_metadata_bytes + 77;
 
         let compact = to_jsonl_compact(&index).unwrap();
         assert!(!compact.lines().nth(1).unwrap().is_empty());
@@ -791,6 +1277,8 @@ mod tests {
         assert!(header["snapshots"][1].get("parent_uuid").is_none());
         assert!(header["snapshots"][1].get("description").is_none());
         assert_eq!(header["snapshots"][0]["parent_root_id"], 260);
+        assert_eq!(header["totals"]["accounted_metadata_bytes"], 6144);
+        assert_eq!(header["totals"]["unexplained_metadata_bytes"], 77);
 
         let parsed = read_index_str(&compact).unwrap();
         assert_eq!(parsed, index);
@@ -798,8 +1286,10 @@ mod tests {
 
     #[test]
     fn reader_accepts_crlf_line_endings() {
-        let crlf = FIXTURE.replace('\n', "\r\n");
-        assert_eq!(read_index_str(&crlf).unwrap(), fixture_index());
+        let crlf_v2 = V2_FIXTURE.replace('\n', "\r\n");
+        assert_eq!(read_index_str(&crlf_v2).unwrap(), fixture_index());
+        let crlf_v1 = V1_FIXTURE.replace('\n', "\r\n");
+        assert_eq!(read_index_str(&crlf_v1).unwrap(), v1_fixture_index());
     }
 
     #[test]
@@ -826,15 +1316,20 @@ mod tests {
 
     #[test]
     fn rejects_truncated_or_corrupt_lines() {
-        let header = FIXTURE.lines().next().unwrap();
+        let header = V2_FIXTURE.lines().next().unwrap();
         assert_malformed("{\"kind\":\"header\"", 1, "invalid JSON");
         assert_malformed(
             &format!("{header}\n{{\"kind\":\"group\",\"owners\":[257]"),
             2,
             "invalid JSON",
         );
-        assert_malformed(&format!("{FIXTURE}not json\n"), 6, "invalid JSON");
-        let first_group = FIXTURE.lines().nth(1).unwrap();
+        let appended_line = V2_FIXTURE.lines().count() + 1;
+        assert_malformed(
+            &format!("{V2_FIXTURE}not json\n"),
+            appended_line,
+            "invalid JSON",
+        );
+        let first_group = V2_FIXTURE.lines().nth(1).unwrap();
         assert_malformed(&format!("{header}\n\n{first_group}\n"), 2, "empty line");
     }
 
@@ -871,7 +1366,7 @@ mod tests {
         assert_malformed(&missing_version, 1, "missing required field `version`");
 
         let string_version = mutated_fixture(|header| {
-            header.insert("version".to_string(), Value::String("1".to_string()));
+            header.insert("version".to_string(), Value::String("2".to_string()));
         });
         assert_malformed(&string_version, 1, "non-negative integer");
 
@@ -900,11 +1395,35 @@ mod tests {
             header.insert("scanned_at".to_string(), Value::String(String::new()));
         });
         assert_malformed(&empty_scanned_at, 1, "`scanned_at` must not be empty");
+
+        let missing_accounted_metadata = mutated_fixture(|header| {
+            header["totals"]
+                .as_object_mut()
+                .unwrap()
+                .remove("accounted_metadata_bytes");
+        });
+        assert_malformed(
+            &missing_accounted_metadata,
+            1,
+            "missing field `accounted_metadata_bytes`",
+        );
+
+        let missing_unexplained_metadata = mutated_fixture(|header| {
+            header["totals"]
+                .as_object_mut()
+                .unwrap()
+                .remove("unexplained_metadata_bytes");
+        });
+        assert_malformed(
+            &missing_unexplained_metadata,
+            1,
+            "missing field `unexplained_metadata_bytes`",
+        );
     }
 
     #[test]
     fn rejects_unknown_newer_version_clearly() {
-        for version in [0u64, 2, 99] {
+        for version in [0u64, 3, 99] {
             let input = mutated_fixture(|header| {
                 header.insert("version".to_string(), Value::from(version));
             });
@@ -914,7 +1433,7 @@ mod tests {
                     assert_eq!(found, version);
                     let text = IndexError::UnsupportedVersion { version }.to_string();
                     assert!(text.contains(&format!("unsupported index version {version}")));
-                    assert!(text.contains("supports version 1"));
+                    assert!(text.contains("supports versions 1 and 2"));
                 }
                 other => panic!("expected unsupported version, got {other:?}"),
             }
@@ -958,9 +1477,20 @@ mod tests {
         });
         assert_malformed(&mismatched_data_used, 1, "data_used_bytes");
 
+        let mismatched_metadata_totals = mutated_fixture(|header| {
+            header["totals"]["accounted_metadata_bytes"] = Value::from(1);
+        });
+        assert_malformed(&mismatched_metadata_totals, 1, "accounted_metadata_bytes");
+
+        let mismatched_metadata_used = mutated_fixture(|header| {
+            header["totals"]["metadata_used_bytes"] = Value::from(999_999);
+        });
+        assert_malformed(&mismatched_metadata_used, 1, "metadata_used_bytes");
+
         let stale_inconsistent = mutated_fixture(|header| {
             header["filesystem"]["stale"] = Value::Bool(true);
             header["totals"]["data_used_bytes"] = Value::from(1);
+            header["totals"]["metadata_used_bytes"] = Value::from(1);
         });
         let parsed = read_index_str(&stale_inconsistent).unwrap();
         assert!(parsed.filesystem.stale);
@@ -972,8 +1502,7 @@ mod tests {
     }
 
     fn fixture_with_group(group: &str) -> String {
-        let header = FIXTURE.lines().next().unwrap();
-        format!("{header}\n{group}\n")
+        fixture_with_record(group)
     }
 
     #[test]
@@ -1018,14 +1547,233 @@ mod tests {
             2,
             "unknown owner root id 999",
         );
+        let duplicate_line = V2_FIXTURE.lines().count() + 1;
         assert_malformed(
-            &format!("{FIXTURE}{{\"kind\":\"group\",\"owners\":[257],\"bytes\":1}}\n"),
-            6,
+            &format!("{V2_FIXTURE}{{\"kind\":\"group\",\"owners\":[257],\"bytes\":1}}\n"),
+            duplicate_line,
             "duplicate group",
         );
         let mismatched_totals =
             fixture_with_group("{\"kind\":\"group\",\"owners\":[257],\"bytes\":1}");
         assert_malformed(&mismatched_totals, 1, "accounted_data_bytes");
+    }
+
+    #[test]
+    fn rejects_invalid_metadata_group_records() {
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"metadata_group\",\"owners\":[257]}"),
+            2,
+            "missing field `bytes`",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"metadata_group\",\"bytes\":1}"),
+            2,
+            "missing field `owners`",
+        );
+        assert_malformed(
+            &fixture_with_group(
+                "{\"kind\":\"metadata_group\",\"owners\":[257],\"bytes\":1,\"extra\":2}",
+            ),
+            2,
+            "unknown field `extra`",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"metadata_group\",\"owners\":[],\"bytes\":1}"),
+            2,
+            "must not be empty",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"metadata_group\",\"owners\":[258,257],\"bytes\":1}"),
+            2,
+            "must be sorted",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"metadata_group\",\"owners\":[257,257],\"bytes\":1}"),
+            2,
+            "must not contain duplicate",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"metadata_group\",\"owners\":[999],\"bytes\":1}"),
+            2,
+            "unknown owner root id 999",
+        );
+        let duplicate_line = V2_FIXTURE.lines().count() + 1;
+        assert_malformed(
+            &format!("{V2_FIXTURE}{{\"kind\":\"metadata_group\",\"owners\":[257],\"bytes\":1}}\n"),
+            duplicate_line,
+            "duplicate metadata group",
+        );
+        let mut header = header_value(V2_FIXTURE);
+        header["totals"]["accounted_data_bytes"] = Value::from(0);
+        let mismatched_totals = format!(
+            "{}\n{{\"kind\":\"metadata_group\",\"owners\":[257],\"bytes\":1}}\n",
+            serde_json::to_string(&header).unwrap()
+        );
+        assert_malformed(&mismatched_totals, 1, "accounted_metadata_bytes");
+    }
+
+    #[test]
+    fn metadata_group_validation_rejects_bad_in_memory_indexes() {
+        let mut index = fixture_index();
+        index.metadata_groups[0].owners = vec![257, 256];
+        assert!(
+            validate_index(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("must be sorted")
+        );
+
+        let mut index = fixture_index();
+        index.metadata_groups[0].owners = vec![];
+        assert!(matches!(
+            validate_index(&index),
+            Err(IndexError::Invalid(message)) if message.contains("must not be empty")
+        ));
+
+        let mut index = fixture_index();
+        index.metadata_groups[0].owners = vec![999];
+        assert!(
+            validate_index(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown owner root id 999")
+        );
+
+        let mut index = fixture_index();
+        let duplicate = index.metadata_groups[0].clone();
+        index.metadata_groups.push(duplicate);
+        assert!(
+            validate_index(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate metadata group")
+        );
+
+        let mut index = fixture_index();
+        index.metadata_groups[0].bytes += 1;
+        assert!(
+            validate_index(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("accounted_metadata_bytes")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_file_records() {
+        assert_malformed(
+            &fixture_with_group(
+                "{\"kind\":\"file\",\"root_id\":999,\"path\":\"/a\",\"bytes\":1,\"exclusive_bytes\":1,\"shared_bytes\":0}",
+            ),
+            2,
+            "unknown owner root id 999",
+        );
+        assert_malformed(
+            &fixture_with_group(
+                "{\"kind\":\"file\",\"root_id\":256,\"path\":\"relative\",\"bytes\":1,\"exclusive_bytes\":1,\"shared_bytes\":0}",
+            ),
+            2,
+            "must be absolute",
+        );
+        assert_malformed(
+            &fixture_with_group(
+                "{\"kind\":\"file\",\"root_id\":256,\"path\":\"\",\"bytes\":1,\"exclusive_bytes\":1,\"shared_bytes\":0}",
+            ),
+            2,
+            "must not be empty",
+        );
+        assert_malformed(
+            &fixture_with_group(
+                "{\"kind\":\"file\",\"root_id\":256,\"path\":\"/a\\u0000b\",\"bytes\":1,\"exclusive_bytes\":1,\"shared_bytes\":0}",
+            ),
+            2,
+            "NUL",
+        );
+        assert_malformed(
+            &fixture_with_group(
+                "{\"kind\":\"file\",\"root_id\":256,\"path\":\"/a\",\"bytes\":2,\"exclusive_bytes\":1,\"shared_bytes\":0}",
+            ),
+            2,
+            "exclusive_bytes + shared_bytes",
+        );
+        assert_malformed(
+            &fixture_with_group(
+                "{\"kind\":\"file\",\"root_id\":256,\"path\":\"/a\",\"bytes\":0,\"exclusive_bytes\":18446744073709551615,\"shared_bytes\":1}",
+            ),
+            2,
+            "overflows u64",
+        );
+        assert_malformed(
+            &fixture_with_group(
+                "{\"kind\":\"file\",\"root_id\":256,\"path\":\"/a\",\"bytes\":1,\"exclusive_bytes\":1}",
+            ),
+            2,
+            "missing field `shared_bytes`",
+        );
+        assert_malformed(
+            &fixture_with_group(
+                "{\"kind\":\"file\",\"root_id\":256,\"path\":\"/a\",\"bytes\":1,\"exclusive_bytes\":1,\"shared_bytes\":0,\"extra\":1}",
+            ),
+            2,
+            "unknown field `extra`",
+        );
+        let duplicate_line = V2_FIXTURE.lines().count() + 1;
+        assert_malformed(
+            &format!(
+                "{V2_FIXTURE}{{\"kind\":\"file\",\"root_id\":256,\"path\":\"/file.bin\",\"bytes\":1,\"exclusive_bytes\":1,\"shared_bytes\":0}}\n"
+            ),
+            duplicate_line,
+            "duplicate file record",
+        );
+    }
+
+    #[test]
+    fn file_validation_rejects_bad_in_memory_indexes() {
+        let mut index = fixture_index();
+        index.files[0].root_id = 999;
+        assert!(
+            validate_index(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown owner root id 999")
+        );
+
+        let mut index = fixture_index();
+        index.files[0].path = "relative".to_string();
+        assert!(
+            validate_index(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("must be absolute")
+        );
+
+        let mut index = fixture_index();
+        index.files[0].path = "/bad\0path".to_string();
+        assert!(
+            validate_index(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("NUL")
+        );
+
+        let mut index = fixture_index();
+        index.files[0].bytes += 1;
+        assert!(
+            validate_index(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("exclusive_bytes + shared_bytes")
+        );
+
+        let mut index = fixture_index();
+        let duplicate = index.files[0].clone();
+        index.files.push(duplicate);
+        assert!(
+            validate_index(&index)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate file")
+        );
     }
 
     #[test]
@@ -1054,7 +1802,11 @@ mod tests {
 
         write_index_file_atomic(&path, &index).unwrap();
         assert_eq!(read_index_file(&path).unwrap(), index);
-        assert_eq!(fs::read_to_string(&path).unwrap(), FIXTURE);
+        assert_eq!(fs::read_to_string(&path).unwrap(), V2_FIXTURE);
+        let header: Value =
+            serde_json::from_str(fs::read_to_string(&path).unwrap().lines().next().unwrap())
+                .unwrap();
+        assert_eq!(header["version"], 2);
 
         let mut updated = index.clone();
         updated.totals.unexplained_data_bytes = 12345;
