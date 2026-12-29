@@ -1,0 +1,1043 @@
+//! JSONL v1 index format: validation, compact/pretty output, and atomic file
+//! writing.
+//!
+//! The on-disk format is a UTF-8 JSON Lines stream:
+//!
+//! 1. A single `header` record describing the scan, filesystem, owners, and
+//!    totals.
+//! 2. Zero or more `group` records, one per identical owner set.
+//!
+//! Both records are compact single-line JSON in files. Pretty output is meant
+//! for human inspection on stdout and is still a stream of valid JSON values
+//! for tools such as `jq`.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::model::{Filesystem, Group, Index, LiveRoot, Snapshot, Totals};
+
+/// Marker stored in the `format` field of every index header.
+pub const INDEX_FORMAT: &str = "lastref-index";
+/// Version supported by this build.
+pub const INDEX_VERSION: u32 = 1;
+
+/// Errors returned while reading, validating, or writing an index.
+#[derive(Debug)]
+pub enum IndexError {
+    /// Filesystem I/O failed.
+    Io(io::Error),
+    /// A line could not be parsed or failed record-level validation.
+    Malformed {
+        /// 1-based line number in the input.
+        line: usize,
+        /// Human-readable explanation.
+        message: String,
+    },
+    /// The index header declared a version this build cannot handle.
+    UnsupportedVersion {
+        /// Version found in the header.
+        version: u64,
+    },
+    /// An in-memory index failed validation before being written.
+    Invalid(String),
+}
+
+impl fmt::Display for IndexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "I/O error: {error}"),
+            Self::Malformed { line, message } => {
+                write!(f, "malformed index at line {line}: {message}")
+            }
+            Self::UnsupportedVersion { version } => write!(
+                f,
+                "unsupported index version {version} (this build supports version {INDEX_VERSION})"
+            ),
+            Self::Invalid(message) => write!(f, "invalid index: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for IndexError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for IndexError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Serialize)]
+struct HeaderRecordRef<'a> {
+    kind: &'static str,
+    format: &'static str,
+    version: u32,
+    scanned_at: &'a str,
+    filesystem: &'a Filesystem,
+    snapshots: &'a [Snapshot],
+    live_roots: &'a [LiveRoot],
+    totals: &'a Totals,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeaderRecord {
+    kind: String,
+    format: String,
+    version: u64,
+    scanned_at: String,
+    filesystem: Filesystem,
+    snapshots: Vec<Snapshot>,
+    live_roots: Vec<LiveRoot>,
+    totals: Totals,
+}
+
+#[derive(Serialize)]
+struct GroupRecordRef<'a> {
+    kind: &'static str,
+    owners: &'a [u64],
+    bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupRecord {
+    kind: String,
+    owners: Vec<u64>,
+    bytes: u64,
+}
+
+fn malformed(line: usize, message: impl Into<String>) -> IndexError {
+    IndexError::Malformed {
+        line,
+        message: message.into(),
+    }
+}
+
+fn required_str<'a>(
+    object: &'a Map<String, Value>,
+    field: &str,
+    line: usize,
+) -> Result<&'a str, IndexError> {
+    match object.get(field) {
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => Err(malformed(line, format!("field `{field}` must be a string"))),
+        None => Err(malformed(line, format!("missing required field `{field}`"))),
+    }
+}
+
+fn parse_header(value: Value, line: usize) -> Result<Index, IndexError> {
+    {
+        let object = value
+            .as_object()
+            .ok_or_else(|| malformed(line, "expected header JSON object"))?;
+        let kind = required_str(object, "kind", line)?;
+        if kind != "header" {
+            return Err(malformed(
+                line,
+                format!("expected a header record with kind \"header\", found {kind:?}"),
+            ));
+        }
+        let format = required_str(object, "format", line)?;
+        if format != INDEX_FORMAT {
+            return Err(malformed(
+                line,
+                format!("unsupported index format {format:?} (expected {INDEX_FORMAT:?})"),
+            ));
+        }
+        let version_value = object
+            .get("version")
+            .ok_or_else(|| malformed(line, "missing required field `version`"))?;
+        let version = version_value
+            .as_u64()
+            .ok_or_else(|| malformed(line, "field `version` must be a non-negative integer"))?;
+        if version != u64::from(INDEX_VERSION) {
+            return Err(IndexError::UnsupportedVersion { version });
+        }
+    }
+
+    let record: HeaderRecord = serde_json::from_value(value)
+        .map_err(|error| malformed(line, format!("invalid header record: {error}")))?;
+    if record.kind != "header"
+        || record.format != INDEX_FORMAT
+        || record.version != u64::from(INDEX_VERSION)
+    {
+        return Err(malformed(line, "header record fields are inconsistent"));
+    }
+    let HeaderRecord {
+        kind: _,
+        format: _,
+        version: _,
+        scanned_at,
+        filesystem,
+        snapshots,
+        live_roots,
+        totals,
+    } = record;
+
+    let index = Index {
+        scanned_at,
+        filesystem,
+        snapshots,
+        live_roots,
+        totals,
+        groups: Vec::new(),
+    };
+    validate_metadata(&index).map_err(|message| malformed(line, message))?;
+    Ok(index)
+}
+
+fn parse_group(
+    value: Value,
+    line: usize,
+    known_owners: &BTreeSet<u64>,
+) -> Result<Group, IndexError> {
+    {
+        let object = value
+            .as_object()
+            .ok_or_else(|| malformed(line, "expected group JSON object"))?;
+        let kind = required_str(object, "kind", line)?;
+        if kind != "group" {
+            return Err(malformed(
+                line,
+                format!("unknown record kind {kind:?} (expected \"group\")"),
+            ));
+        }
+    }
+
+    let record: GroupRecord = serde_json::from_value(value)
+        .map_err(|error| malformed(line, format!("invalid group record: {error}")))?;
+    if record.kind != "group" {
+        return Err(malformed(
+            line,
+            format!("unknown record kind {:?} (expected \"group\")", record.kind),
+        ));
+    }
+    let GroupRecord {
+        kind: _,
+        owners,
+        bytes,
+    } = record;
+    let group = Group { owners, bytes };
+    validate_group(&group).map_err(|message| malformed(line, message))?;
+    for &owner in &group.owners {
+        if !known_owners.contains(&owner) {
+            return Err(malformed(
+                line,
+                format!("group references unknown owner root id {owner}"),
+            ));
+        }
+    }
+    Ok(group)
+}
+
+/// Read and validate an index from a compact JSONL reader.
+pub fn read_index<R: BufRead>(mut reader: R) -> Result<Index, IndexError> {
+    let mut buffer = Vec::new();
+    let mut line_number = 0usize;
+    let mut header: Option<Index> = None;
+    let mut known_owners = BTreeSet::new();
+    let mut groups = Vec::new();
+    let mut seen_owner_sets: BTreeSet<Vec<u64>> = BTreeSet::new();
+
+    loop {
+        buffer.clear();
+        let bytes_read = reader.read_until(b'\n', &mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_number += 1;
+
+        let mut line = buffer.as_slice();
+        if let Some(stripped) = line.strip_suffix(b"\n") {
+            line = stripped;
+        }
+        if let Some(stripped) = line.strip_suffix(b"\r") {
+            line = stripped;
+        }
+        let text = std::str::from_utf8(line)
+            .map_err(|_| malformed(line_number, "line is not valid UTF-8"))?;
+        if text.trim().is_empty() {
+            return Err(malformed(
+                line_number,
+                "empty line (expected a JSON record)",
+            ));
+        }
+        let value: Value = serde_json::from_str(text)
+            .map_err(|error| malformed(line_number, format!("invalid JSON: {error}")))?;
+
+        if header.is_none() {
+            let index = parse_header(value, line_number)?;
+            known_owners = index.owner_root_ids();
+            header = Some(index);
+        } else {
+            let group = parse_group(value, line_number, &known_owners)?;
+            if !seen_owner_sets.insert(group.owners.clone()) {
+                return Err(malformed(
+                    line_number,
+                    format!("duplicate group for owners {:?}", group.owners),
+                ));
+            }
+            groups.push(group);
+        }
+    }
+
+    let mut index = header.ok_or_else(|| malformed(1, "empty input: missing header record"))?;
+    index.groups = groups;
+    validate_groups_and_totals(&index)
+        .map_err(|message| malformed(1, format!("invalid index: {message}")))?;
+    Ok(index)
+}
+
+/// Read and validate an index from a string of compact JSONL.
+pub fn read_index_str(input: &str) -> Result<Index, IndexError> {
+    read_index(input.as_bytes())
+}
+
+/// Read and validate an index from a file.
+pub fn read_index_file(path: &Path) -> Result<Index, IndexError> {
+    let file = File::open(path)?;
+    read_index(BufReader::new(file))
+}
+
+/// Validate an in-memory index against the v1 invariants.
+pub fn validate_index(index: &Index) -> Result<(), IndexError> {
+    validate_metadata(index).map_err(IndexError::Invalid)?;
+    validate_groups_and_totals(index).map_err(IndexError::Invalid)
+}
+
+fn validate_metadata(index: &Index) -> Result<(), String> {
+    if index.scanned_at.trim().is_empty() {
+        return Err("`scanned_at` must not be empty".to_string());
+    }
+    if index.filesystem.uuid.trim().is_empty() {
+        return Err("`filesystem.uuid` must not be empty".to_string());
+    }
+    if index.filesystem.mountpoint.trim().is_empty() {
+        return Err("`filesystem.mountpoint` must not be empty".to_string());
+    }
+
+    let mut snapshot_ids = BTreeSet::new();
+    let mut snapshot_roots = BTreeSet::new();
+    for (position, snapshot) in index.snapshots.iter().enumerate() {
+        if snapshot.id.trim().is_empty() {
+            return Err(format!("snapshot {position}: `id` must not be empty"));
+        }
+        if !snapshot_ids.insert(snapshot.id.as_str()) {
+            return Err(format!(
+                "snapshot {position}: duplicate snapshot id {:?}",
+                snapshot.id
+            ));
+        }
+        if !snapshot_roots.insert(snapshot.root_id) {
+            return Err(format!(
+                "snapshot {position}: duplicate snapshot root id {}",
+                snapshot.root_id
+            ));
+        }
+        if snapshot.path.trim().is_empty() {
+            return Err(format!("snapshot {position}: `path` must not be empty"));
+        }
+        if snapshot.manager.trim().is_empty() {
+            return Err(format!("snapshot {position}: `manager` must not be empty"));
+        }
+        if snapshot.display_name.trim().is_empty() {
+            return Err(format!(
+                "snapshot {position}: `display_name` must not be empty"
+            ));
+        }
+    }
+
+    let mut live_roots = BTreeSet::new();
+    for (position, live_root) in index.live_roots.iter().enumerate() {
+        if live_root.path.trim().is_empty() {
+            return Err(format!("live root {position}: `path` must not be empty"));
+        }
+        if !live_roots.insert(live_root.root_id) {
+            return Err(format!(
+                "live root {position}: duplicate live root id {}",
+                live_root.root_id
+            ));
+        }
+    }
+
+    if let Some(root_id) = snapshot_roots.intersection(&live_roots).next() {
+        return Err(format!(
+            "root id {root_id} appears as both a snapshot and a live root"
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_group(group: &Group) -> Result<(), String> {
+    if group.owners.is_empty() {
+        return Err("group `owners` must not be empty".to_string());
+    }
+    for pair in group.owners.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(format!(
+                "group `owners` must not contain duplicate root id {}",
+                pair[0]
+            ));
+        }
+        if pair[0] > pair[1] {
+            return Err(format!(
+                "group `owners` must be sorted in strictly increasing order ({} before {})",
+                pair[0], pair[1]
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_groups_and_totals(index: &Index) -> Result<(), String> {
+    let known_owners = index.owner_root_ids();
+    let mut seen_owner_sets: BTreeSet<&[u64]> = BTreeSet::new();
+    let mut accounted = 0u64;
+
+    for (position, group) in index.groups.iter().enumerate() {
+        validate_group(group).map_err(|message| format!("group {position}: {message}"))?;
+        for &owner in &group.owners {
+            if !known_owners.contains(&owner) {
+                return Err(format!(
+                    "group {position}: references unknown owner root id {owner}"
+                ));
+            }
+        }
+        if !seen_owner_sets.insert(group.owners.as_slice()) {
+            return Err(format!(
+                "group {position}: duplicate group for owners {:?}",
+                group.owners
+            ));
+        }
+        accounted = accounted
+            .checked_add(group.bytes)
+            .ok_or_else(|| format!("group {position}: accounted byte total overflows u64"))?;
+    }
+
+    if index.totals.accounted_data_bytes != accounted {
+        return Err(format!(
+            "`totals.accounted_data_bytes` is {}, but groups sum to {accounted}",
+            index.totals.accounted_data_bytes
+        ));
+    }
+
+    Ok(())
+}
+
+fn encode_error(error: serde_json::Error) -> IndexError {
+    IndexError::Invalid(format!("failed to encode index: {error}"))
+}
+
+fn write_json_record<W: Write, T: Serialize>(
+    writer: &mut W,
+    record: &T,
+    pretty: bool,
+) -> Result<(), IndexError> {
+    let mut text = if pretty {
+        serde_json::to_string_pretty(record)
+    } else {
+        serde_json::to_string(record)
+    }
+    .map_err(encode_error)?;
+    text.push('\n');
+    writer.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+fn header_record(index: &Index) -> HeaderRecordRef<'_> {
+    HeaderRecordRef {
+        kind: "header",
+        format: INDEX_FORMAT,
+        version: INDEX_VERSION,
+        scanned_at: &index.scanned_at,
+        filesystem: &index.filesystem,
+        snapshots: &index.snapshots,
+        live_roots: &index.live_roots,
+        totals: &index.totals,
+    }
+}
+
+fn write_compact_unchecked<W: Write>(index: &Index, writer: &mut W) -> Result<(), IndexError> {
+    write_json_record(writer, &header_record(index), false)?;
+    for group in &index.groups {
+        let record = GroupRecordRef {
+            kind: "group",
+            owners: &group.owners,
+            bytes: group.bytes,
+        };
+        write_json_record(writer, &record, false)?;
+    }
+    Ok(())
+}
+
+/// Write an index as compact JSONL (one JSON record per line) to `writer`.
+pub fn write_index_compact<W: Write>(index: &Index, writer: W) -> Result<(), IndexError> {
+    validate_index(index)?;
+    let mut writer = writer;
+    write_compact_unchecked(index, &mut writer)
+}
+
+/// Write an index as pretty-printed JSON records to `writer`.
+///
+/// Each record is formatted with indentation and terminated by a newline, so
+/// the output is human-readable and remains a valid stream of JSON values for
+/// `jq` and similar tools. This is not the compact on-disk JSONL format;
+/// [`read_index`] expects the compact format.
+pub fn write_index_pretty<W: Write>(index: &Index, writer: W) -> Result<(), IndexError> {
+    validate_index(index)?;
+    let mut writer = writer;
+    write_json_record(&mut writer, &header_record(index), true)?;
+    for group in &index.groups {
+        let record = GroupRecordRef {
+            kind: "group",
+            owners: &group.owners,
+            bytes: group.bytes,
+        };
+        write_json_record(&mut writer, &record, true)?;
+    }
+    Ok(())
+}
+
+/// Serialize an index to a compact JSONL string.
+pub fn to_jsonl_compact(index: &Index) -> Result<String, IndexError> {
+    let mut output = Vec::new();
+    write_index_compact(index, &mut output)?;
+    String::from_utf8(output)
+        .map_err(|error| IndexError::Invalid(format!("encoded index is not UTF-8: {error}")))
+}
+
+/// Serialize an index to a pretty-printed JSON stream string.
+pub fn to_jsonl_pretty(index: &Index) -> Result<String, IndexError> {
+    let mut output = Vec::new();
+    write_index_pretty(index, &mut output)?;
+    String::from_utf8(output)
+        .map_err(|error| IndexError::Invalid(format!("encoded index is not UTF-8: {error}")))
+}
+
+/// Write a compact index atomically to `path`.
+///
+/// The index is written to a temporary file in the same directory and renamed
+/// over `path` only after a successful write/flush/sync. On failure, the
+/// temporary file is removed and an existing destination is left untouched.
+pub fn write_index_file_atomic(path: &Path, index: &Index) -> Result<(), IndexError> {
+    validate_index(index)?;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        IndexError::Invalid(format!("output path {} has no file name", path.display()))
+    })?;
+    let file_name = file_name.to_string_lossy();
+
+    let mut attempt = 0u32;
+    let (temp_path, mut temp_file) = loop {
+        let candidate = parent.join(format!(".{file_name}.tmp-{}-{attempt}", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(IndexError::Io(error)),
+        }
+    };
+
+    let write_result = (|| -> Result<(), IndexError> {
+        write_compact_unchecked(index, &mut temp_file)?;
+        temp_file.flush()?;
+        temp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(temp_file);
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(IndexError::Io(error));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Group;
+
+    const FIXTURE: &str = include_str!("../tests/fixtures/index-v1.jsonl");
+
+    fn fixture_index() -> Index {
+        read_index_str(FIXTURE).unwrap()
+    }
+
+    fn header_value() -> Value {
+        serde_json::from_str(FIXTURE.lines().next().unwrap()).unwrap()
+    }
+
+    fn fixture_with_header(header: &Value) -> String {
+        let mut output = serde_json::to_string(header).unwrap();
+        output.push('\n');
+        for line in FIXTURE.lines().skip(1) {
+            output.push_str(line);
+            output.push('\n');
+        }
+        output
+    }
+
+    fn mutated_fixture(mutate: impl FnOnce(&mut Map<String, Value>)) -> String {
+        let mut value = header_value();
+        mutate(value.as_object_mut().unwrap());
+        fixture_with_header(&value)
+    }
+
+    fn assert_malformed(input: &str, expected_line: usize, needle: &str) {
+        let error = read_index_str(input).unwrap_err();
+        match &error {
+            IndexError::Malformed { line, message } => {
+                assert_eq!(*line, expected_line, "error was: {error}");
+                assert!(
+                    message.contains(needle),
+                    "message {message:?} does not contain {needle:?}"
+                );
+            }
+            other => panic!("expected malformed error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn golden_fixture_reads_with_expected_fields_and_round_trips_exactly() {
+        let index = fixture_index();
+
+        assert_eq!(index.scanned_at, "2026-12-29T12:00:00Z");
+        assert_eq!(
+            index.filesystem,
+            Filesystem {
+                uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+                mountpoint: "/".to_string(),
+            }
+        );
+        assert_eq!(index.snapshots.len(), 2);
+        assert_eq!(index.snapshots[0].id, "snapper:1");
+        assert_eq!(index.snapshots[0].root_id, 257);
+        assert_eq!(index.snapshots[0].path, ".snapshots/1/snapshot");
+        assert_eq!(index.snapshots[0].manager, "snapper");
+        assert_eq!(index.snapshots[0].display_name, "1");
+        assert_eq!(
+            index.snapshots[0].timestamp.as_deref(),
+            Some("2026-12-29T11:00:00Z")
+        );
+        assert_eq!(index.snapshots[1].root_id, 258);
+        assert_eq!(
+            index.live_roots,
+            vec![LiveRoot {
+                root_id: 256,
+                path: "/".to_string(),
+            }]
+        );
+        assert_eq!(
+            index.totals,
+            Totals {
+                accounted_data_bytes: 12288,
+                unexplained_bytes: 4096,
+            }
+        );
+        assert_eq!(
+            index.groups,
+            vec![
+                Group {
+                    owners: vec![256, 257],
+                    bytes: 4096,
+                },
+                Group {
+                    owners: vec![256],
+                    bytes: 2048,
+                },
+                Group {
+                    owners: vec![257, 258],
+                    bytes: 4096,
+                },
+                Group {
+                    owners: vec![257],
+                    bytes: 2048,
+                },
+            ]
+        );
+
+        assert!(validate_index(&index).is_ok());
+        assert_eq!(to_jsonl_compact(&index).unwrap(), FIXTURE);
+    }
+
+    #[test]
+    fn fixture_selection_math_respects_live_roots() {
+        let index = fixture_index();
+        assert_eq!(index.freed_bytes([257]), 2048);
+        assert_eq!(index.freed_bytes([258]), 0);
+        assert_eq!(index.freed_bytes([257, 258]), 6144);
+        assert_eq!(index.freed_bytes([256]), 0);
+        assert_eq!(index.freed_bytes([256, 257, 258]), 6144);
+    }
+
+    #[test]
+    fn compact_and_pretty_writers_match_string_helpers() {
+        let index = fixture_index();
+
+        let mut compact = Vec::new();
+        write_index_compact(&index, &mut compact).unwrap();
+        assert_eq!(compact, FIXTURE.as_bytes());
+        assert_eq!(to_jsonl_compact(&index).unwrap().as_bytes(), compact);
+
+        let mut pretty = Vec::new();
+        write_index_pretty(&index, &mut pretty).unwrap();
+        let pretty_string = String::from_utf8(pretty).unwrap();
+        assert_eq!(to_jsonl_pretty(&index).unwrap(), pretty_string);
+        assert!(pretty_string.contains("\n  \"kind\": \"header\""));
+        assert!(pretty_string.ends_with("}\n"));
+
+        let values: Vec<Value> = serde_json::Deserializer::from_str(&pretty_string)
+            .into_iter::<Value>()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(values.len(), index.groups.len() + 1);
+        assert_eq!(values[0]["kind"], "header");
+        assert!(values[1..].iter().all(|value| value["kind"] == "group"));
+    }
+
+    #[test]
+    fn round_trip_preserves_optional_fields_and_omits_missing_ones() {
+        let mut index = fixture_index();
+        index.snapshots[0].parent_root_id = Some(256);
+        index.snapshots[0].description = Some("before upgrade".to_string());
+        index.snapshots[1].timestamp = None;
+        index.totals.unexplained_bytes = 99;
+
+        let compact = to_jsonl_compact(&index).unwrap();
+        assert!(!compact.lines().nth(1).unwrap().is_empty());
+        let header: Value = serde_json::from_str(compact.lines().next().unwrap()).unwrap();
+        assert!(header["snapshots"][1].get("timestamp").is_none());
+        assert!(header["snapshots"][1].get("parent_root_id").is_none());
+        assert!(header["snapshots"][1].get("description").is_none());
+        assert_eq!(header["snapshots"][0]["parent_root_id"], 256);
+
+        let parsed = read_index_str(&compact).unwrap();
+        assert_eq!(parsed, index);
+    }
+
+    #[test]
+    fn reader_accepts_crlf_line_endings() {
+        let crlf = FIXTURE.replace('\n', "\r\n");
+        assert_eq!(read_index_str(&crlf).unwrap(), fixture_index());
+    }
+
+    #[test]
+    fn rejects_empty_and_non_object_input() {
+        assert_malformed("", 1, "missing header record");
+        assert_malformed("\n", 1, "empty line");
+        assert_malformed("   \n", 1, "empty line");
+        assert_malformed("[]", 1, "expected header JSON object");
+        assert_malformed("null", 1, "expected header JSON object");
+    }
+
+    #[test]
+    fn rejects_invalid_utf8() {
+        let bytes = [b'{', 0xff, b'}', b'\n'];
+        let error = read_index(&bytes[..]).unwrap_err();
+        match error {
+            IndexError::Malformed { line, message } => {
+                assert_eq!(line, 1);
+                assert!(message.contains("valid UTF-8"));
+            }
+            other => panic!("expected malformed error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_or_corrupt_lines() {
+        let header = FIXTURE.lines().next().unwrap();
+        assert_malformed("{\"kind\":\"header\"", 1, "invalid JSON");
+        assert_malformed(
+            &format!("{header}\n{{\"kind\":\"group\",\"owners\":[257]"),
+            2,
+            "invalid JSON",
+        );
+        assert_malformed(&format!("{FIXTURE}not json\n"), 6, "invalid JSON");
+        let first_group = FIXTURE.lines().nth(1).unwrap();
+        assert_malformed(&format!("{header}\n\n{first_group}\n"), 2, "empty line");
+    }
+
+    #[test]
+    fn rejects_missing_or_wrong_header_fields() {
+        let missing_scanned_at = mutated_fixture(|header| {
+            header.remove("scanned_at");
+        });
+        assert_malformed(&missing_scanned_at, 1, "missing field `scanned_at`");
+
+        let missing_format = mutated_fixture(|header| {
+            header.remove("format");
+        });
+        assert_malformed(&missing_format, 1, "missing required field `format`");
+
+        let missing_kind = mutated_fixture(|header| {
+            header.remove("kind");
+        });
+        assert_malformed(&missing_kind, 1, "missing required field `kind`");
+
+        let wrong_kind = mutated_fixture(|header| {
+            header.insert("kind".to_string(), Value::String("group".to_string()));
+        });
+        assert_malformed(&wrong_kind, 1, "expected a header record");
+
+        let wrong_format = mutated_fixture(|header| {
+            header.insert("format".to_string(), Value::String("other".to_string()));
+        });
+        assert_malformed(&wrong_format, 1, "unsupported index format");
+
+        let missing_version = mutated_fixture(|header| {
+            header.remove("version");
+        });
+        assert_malformed(&missing_version, 1, "missing required field `version`");
+
+        let string_version = mutated_fixture(|header| {
+            header.insert("version".to_string(), Value::String("1".to_string()));
+        });
+        assert_malformed(&string_version, 1, "non-negative integer");
+
+        let unknown_field = mutated_fixture(|header| {
+            header.insert("future".to_string(), Value::Bool(true));
+        });
+        assert_malformed(&unknown_field, 1, "unknown field `future`");
+
+        let missing_mountpoint = mutated_fixture(|header| {
+            header["filesystem"]
+                .as_object_mut()
+                .unwrap()
+                .remove("mountpoint");
+        });
+        assert_malformed(&missing_mountpoint, 1, "missing field `mountpoint`");
+
+        let missing_snapshot_root = mutated_fixture(|header| {
+            header["snapshots"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("root_id");
+        });
+        assert_malformed(&missing_snapshot_root, 1, "missing field `root_id`");
+
+        let empty_scanned_at = mutated_fixture(|header| {
+            header.insert("scanned_at".to_string(), Value::String(String::new()));
+        });
+        assert_malformed(&empty_scanned_at, 1, "`scanned_at` must not be empty");
+    }
+
+    #[test]
+    fn rejects_unknown_newer_version_clearly() {
+        for version in [0u64, 2, 99] {
+            let input = mutated_fixture(|header| {
+                header.insert("version".to_string(), Value::from(version));
+            });
+            let error = read_index_str(&input).unwrap_err();
+            match error {
+                IndexError::UnsupportedVersion { version: found } => {
+                    assert_eq!(found, version);
+                    let text = IndexError::UnsupportedVersion { version }.to_string();
+                    assert!(text.contains(&format!("unsupported index version {version}")));
+                    assert!(text.contains("supports version 1"));
+                }
+                other => panic!("expected unsupported version, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_header_relationships_and_totals() {
+        let duplicate_root = mutated_fixture(|header| {
+            header["snapshots"][1]["root_id"] = Value::from(257);
+        });
+        assert_malformed(&duplicate_root, 1, "duplicate snapshot root id 257");
+
+        let duplicate_id = mutated_fixture(|header| {
+            header["snapshots"][1]["id"] = Value::from("snapper:1");
+        });
+        assert_malformed(&duplicate_id, 1, "duplicate snapshot id");
+
+        let overlapping = mutated_fixture(|header| {
+            header["live_roots"][0]["root_id"] = Value::from(257);
+        });
+        assert_malformed(
+            &overlapping,
+            1,
+            "appears as both a snapshot and a live root",
+        );
+
+        let duplicate_live = mutated_fixture(|header| {
+            let live = header["live_roots"][0].clone();
+            header["live_roots"].as_array_mut().unwrap().push(live);
+        });
+        assert_malformed(&duplicate_live, 1, "duplicate live root id");
+
+        let mismatched_totals = mutated_fixture(|header| {
+            header["totals"]["accounted_data_bytes"] = Value::from(1);
+        });
+        assert_malformed(&mismatched_totals, 1, "accounted_data_bytes");
+    }
+
+    fn fixture_with_group(group: &str) -> String {
+        let header = FIXTURE.lines().next().unwrap();
+        format!("{header}\n{group}\n")
+    }
+
+    #[test]
+    fn rejects_invalid_group_records() {
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"extent\",\"owners\":[257],\"bytes\":1}"),
+            2,
+            "unknown record kind",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"group\",\"owners\":[257]}"),
+            2,
+            "missing field `bytes`",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"group\",\"bytes\":1}"),
+            2,
+            "missing field `owners`",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"group\",\"owners\":[257],\"bytes\":1,\"extra\":2}"),
+            2,
+            "unknown field `extra`",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"group\",\"owners\":[],\"bytes\":1}"),
+            2,
+            "must not be empty",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"group\",\"owners\":[258,257],\"bytes\":1}"),
+            2,
+            "must be sorted",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"group\",\"owners\":[257,257],\"bytes\":1}"),
+            2,
+            "must not contain duplicate",
+        );
+        assert_malformed(
+            &fixture_with_group("{\"kind\":\"group\",\"owners\":[999],\"bytes\":1}"),
+            2,
+            "unknown owner root id 999",
+        );
+        assert_malformed(
+            &format!("{FIXTURE}{{\"kind\":\"group\",\"owners\":[257],\"bytes\":1}}\n"),
+            6,
+            "duplicate group",
+        );
+        let mismatched_totals =
+            fixture_with_group("{\"kind\":\"group\",\"owners\":[257],\"bytes\":1}");
+        assert_malformed(&mismatched_totals, 1, "accounted_data_bytes");
+    }
+
+    #[test]
+    fn write_validation_rejects_invalid_index_and_writes_nothing() {
+        let mut index = fixture_index();
+        index.totals.accounted_data_bytes += 1;
+
+        let mut output = Vec::new();
+        let error = write_index_compact(&index, &mut output).unwrap_err();
+        assert!(matches!(error, IndexError::Invalid(_)));
+        assert!(output.is_empty());
+
+        let error = write_index_pretty(&index, &mut output).unwrap_err();
+        assert!(matches!(error, IndexError::Invalid(_)));
+        assert!(output.is_empty());
+
+        let error = to_jsonl_compact(&index).unwrap_err();
+        assert!(matches!(error, IndexError::Invalid(_)));
+    }
+
+    #[test]
+    fn atomic_write_writes_replaces_and_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.jsonl");
+        let index = fixture_index();
+
+        write_index_file_atomic(&path, &index).unwrap();
+        assert_eq!(read_index_file(&path).unwrap(), index);
+        assert_eq!(fs::read_to_string(&path).unwrap(), FIXTURE);
+
+        let mut updated = index.clone();
+        updated.totals.unexplained_bytes = 12345;
+        write_index_file_atomic(&path, &updated).unwrap();
+        assert_eq!(read_index_file(&path).unwrap(), updated);
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("index.jsonl")]);
+    }
+
+    #[test]
+    fn atomic_write_leaves_destination_alone_on_validation_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.jsonl");
+        let mut invalid = fixture_index();
+        invalid.totals.accounted_data_bytes += 1;
+
+        let error = write_index_file_atomic(&path, &invalid).unwrap_err();
+        assert!(matches!(error, IndexError::Invalid(_)));
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_when_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+
+        let error = write_index_file_atomic(&target, &fixture_index()).unwrap_err();
+        assert!(matches!(error, IndexError::Io(_)));
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("target")]);
+    }
+
+    #[test]
+    fn atomic_write_reports_missing_parent_and_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("index.jsonl");
+        let error = write_index_file_atomic(&path, &fixture_index()).unwrap_err();
+        assert!(matches!(error, IndexError::Io(_)));
+
+        let missing = dir.path().join("does-not-exist.jsonl");
+        let error = read_index_file(&missing).unwrap_err();
+        assert!(matches!(error, IndexError::Io(_)));
+    }
+}
