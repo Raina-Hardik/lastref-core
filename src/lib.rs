@@ -4,8 +4,10 @@
 //! versioned JSONL index format (`index`). Scanner and CLI layers build on
 //! these APIs.
 
+pub mod cli;
 pub mod index;
 pub mod model;
+pub mod xdg;
 
 pub use index::{
     INDEX_FORMAT, INDEX_VERSION, IndexError, read_index, read_index_file, read_index_str,
